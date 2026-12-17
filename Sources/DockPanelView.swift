@@ -736,25 +736,7 @@ final class DockTileView: NSView {
     }
 
     private func animateClickBounce() {
-        guard let layer = imageView.layer else { return }
-        let edge = (window as? DockBarPanel)?.currentEdge ?? .bottom
-        let keyPath = edge.isVertical ? "transform.translation.x" : "transform.translation.y"
-        // Fork tweak: match the native Dock's slower, higher click bounce
-        // (was 7 pt over 0.15 s total, which felt abrupt).
-        let magnitude = max(10.0, bounds.width * 0.35)
-        let delta: CGFloat = (edge == .right) ? -magnitude : magnitude
-        let bounce = CAKeyframeAnimation(keyPath: keyPath)
-        bounce.values = [0.0, delta, 0.0]
-        bounce.keyTimes = [0.0, 0.45, 1.0]
-        bounce.duration = 0.45
-        bounce.timingFunctions = [
-            CAMediaTimingFunction(name: .easeOut),
-            CAMediaTimingFunction(name: .easeIn)
-        ]
-        layer.add(bounce, forKey: "clickBounce")
-        if !badgeLayer.isHidden {
-            badgeLayer.add(bounce, forKey: "clickBounce")
-        }
+        // Fork tweak: no click bounce, by user preference.
     }
 
     override func mouseDown(with event: NSEvent) {
