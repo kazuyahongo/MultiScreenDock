@@ -1848,7 +1848,7 @@ func testV180MenuBarPersistenceAndNotificationBadges() {
     expect(DockBadgeMatcher.normalizedBadgeText("12345") == "12k", "5-digit badge must abbreviate explicitly to prevent silent digit clipping")
     expect(DockBadgeMatcher.normalizedBadgeText("250000") == "99k+", "6+ digit badge must cap explicitly at 99k+")
     expect(DockBadgeMatcher.normalizedBadgeText("•") == "•", "bullet badge must be preserved")
-    expect(DockBadgeMatcher.normalizedBadgeText("NEWALERT") == "NEW…", "excessively long non-numeric badge must truncate to 4 chars")
+    expect(DockBadgeMatcher.normalizedBadgeText("NEWALERT") == nil, "non-numeric text badge must be hidden (fork tweak)")
 
     let mailURL = URL(fileURLWithPath: "/System/Applications/Mail.app")
     let slackURL = URL(fileURLWithPath: "/Applications/Slack.app")

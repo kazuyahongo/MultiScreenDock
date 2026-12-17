@@ -116,10 +116,12 @@ enum DockBadgeMatcher {
             }
         }
 
-        if trimmed.count > 4 {
-            return String(trimmed.prefix(3)) + "…"
+        // Fork tweak: only numeric counts and the bullet dot are shown.
+        // Text badges (e.g. Comet's) are hidden instead of truncated.
+        if trimmed == "•" {
+            return trimmed
         }
-        return trimmed
+        return nil
     }
 
     static func buildSnapshot(from entries: [RawBadgeEntry]) -> DockBadgeSnapshot {
