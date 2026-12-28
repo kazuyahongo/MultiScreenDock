@@ -737,6 +737,32 @@ enum L10n {
         )
     }
 
+    static var windowMenu: String {
+        tr(
+            en: "Window",
+            es: "Ventana",
+            fr: "Fenêtre",
+            de: "Fenster",
+            pt: "Janela",
+            it: "Finestra",
+            ja: "ウインドウ",
+            zh: "窗口"
+        )
+    }
+
+    static var closeWindow: String {
+        tr(
+            en: "Close",
+            es: "Cerrar",
+            fr: "Fermer",
+            de: "Schließen",
+            pt: "Fechar",
+            it: "Chiudi",
+            ja: "閉じる",
+            zh: "关闭"
+        )
+    }
+
     // MARK: - Items & Context Menu
     static var finderLabel: String {
         tr(
