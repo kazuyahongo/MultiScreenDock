@@ -578,11 +578,36 @@ final class DockTileView: NSView {
     private var lastBadgeFontSize: CGFloat = 0
     private var lastBadgeScale: CGFloat = 0
     private var lastBadgeTextHeight: CGFloat = 0
+    private static let clickBounceAnimKey = "clickBounce"
+    private static let launchBounceAnimKey = "launchBounce"
+    private static let launchBounceSettleAnimKey = "launchBounceSettle"
+
     private var trackingArea: NSTrackingArea?
     private var isHovered = false
+    private(set) var cachedLaunchIdentity: DockLaunchBounceMath.LaunchIdentity?
+    private var activeLaunchBounceToken: UInt64?
+    private var activeLaunchBounceEdge: DockScreenEdge = .bottom
+    private var activeLaunchBounceAmplitude: CGFloat = 0
+    private var activeLaunchBounceKeyPath: String = "transform.translation.y"
+    private var settleDeadlineMonotonic: TimeInterval = 0
+    private var settlePeakAmplitude: CGFloat = 0
+
+    var isLaunchBouncing: Bool { activeLaunchBounceToken != nil }
+    var isLaunchBounceSettling: Bool {
+        settlePeakAmplitude > 0 && ProcessInfo.processInfo.systemUptime < settleDeadlineMonotonic
+    }
+    var currentLaunchBounceAmplitude: CGFloat {
+        isLaunchBouncing ? activeLaunchBounceAmplitude : (isLaunchBounceSettling ? settlePeakAmplitude : 0)
+    }
+
+    private static func launchIdentity(for kind: DockItemKind) -> DockLaunchBounceMath.LaunchIdentity? {
+        guard case .application(let bid, let url) = kind else { return nil }
+        return DockLaunchBounceMath.LaunchIdentity(bundleID: bid, url: url)
+    }
 
     init(item: DockItem, iconSize: CGFloat, tilePadX: CGFloat = 2.5) {
         self.item = item
+        self.cachedLaunchIdentity = Self.launchIdentity(for: item.kind)
         self.iconSize = iconSize
         self.tilePadX = tilePadX
         let width = iconSize + tilePadX * 2
@@ -638,6 +663,7 @@ final class DockTileView: NSView {
         let oldBadge = self.item.badgeLabel
         self.item = newItem
         if oldKind != newItem.kind {
+            cachedLaunchIdentity = Self.launchIdentity(for: newItem.kind)
             imageView.image = newItem.icon
         }
         updateRunningDot()
@@ -795,6 +821,23 @@ final class DockTileView: NSView {
         )
     }
 
+    /// Live visually presented icon rect in `itemsContainer`/`slidingContainer` coordinates,
+    /// incorporating the active GPU bounce or settle presentation transform so mid-air clicks
+    /// hit the animated icon while transparent headroom remains strictly click-through.
+    var livePresentedIconFrameInSuperview: NSRect {
+        let base = liveIconFrameInSuperview
+        let maxAmp = currentLaunchBounceAmplitude
+        guard maxAmp > 0, let pres = imageView.layer?.presentation() else {
+            return base
+        }
+        return DockLaunchBounceMath.presentationTranslatedRect(
+            baseRect: base,
+            translationX: pres.transform.m41,
+            translationY: pres.transform.m42,
+            maxAmplitude: maxAmp
+        )
+    }
+
     /// Updates tile & icon geometry directly on the GPU compositor with implicit CoreAnimation disabled (0 ms latency).
     func applyWaveState(
         slotOriginX: CGFloat,
@@ -873,11 +916,160 @@ final class DockTileView: NSView {
         CATransaction.commit()
     }
 
+    @discardableResult
+    func applyLaunchBounce(
+        bounce: DockLaunchBounceCoordinator.ActiveBounce?,
+        edge: DockScreenEdge,
+        isEnabled: Bool,
+        reduceMotion: Bool,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> (isBouncing: Bool, amplitude: CGFloat, remainingSettleDuration: TimeInterval, remainingSettleAmplitude: CGFloat) {
+        if reduceMotion {
+            cancelAllBounceAnimationsImmediately()
+            return (false, 0, 0, 0)
+        }
+        if !isEnabled {
+            cancelLaunchBounceAnimationsImmediately()
+            return (false, 0, 0, 0)
+        }
+        if let bounce,
+           let spec = DockLaunchBounceMath.bounceSpec(
+               edge: edge,
+               iconSize: iconSize,
+               isEnabled: isEnabled,
+               reduceMotion: reduceMotion
+           ) {
+            if activeLaunchBounceToken == bounce.token,
+               activeLaunchBounceEdge == edge,
+               abs(activeLaunchBounceAmplitude - spec.amplitude) < 0.01,
+               imageView.layer?.animation(forKey: Self.launchBounceAnimKey) != nil {
+                return (true, spec.amplitude, 0, 0)
+            }
+            activeLaunchBounceToken = bounce.token
+            activeLaunchBounceEdge = edge
+            activeLaunchBounceAmplitude = spec.amplitude
+            activeLaunchBounceKeyPath = spec.keyPath
+            settleDeadlineMonotonic = 0
+            settlePeakAmplitude = 0
+
+            imageView.layer?.removeAnimation(forKey: Self.clickBounceAnimKey)
+            badgeLayer.removeAnimation(forKey: Self.clickBounceAnimKey)
+            imageView.layer?.removeAnimation(forKey: Self.launchBounceSettleAnimKey)
+            badgeLayer.removeAnimation(forKey: Self.launchBounceSettleAnimKey)
+
+            imageView.layer?.add(
+                DockLaunchBounceMath.makeKeyframeAnimation(spec: spec, startedAtMonotonic: bounce.startedAtMonotonic, now: now),
+                forKey: Self.launchBounceAnimKey
+            )
+            badgeLayer.add(
+                DockLaunchBounceMath.makeKeyframeAnimation(spec: spec, startedAtMonotonic: bounce.startedAtMonotonic, now: now),
+                forKey: Self.launchBounceAnimKey
+            )
+            return (true, spec.amplitude, 0, 0)
+        }
+
+        if activeLaunchBounceToken != nil {
+            stopLaunchBounce(animated: true, now: now)
+        }
+        if let rem = remainingSettleRequirement(now: now) {
+            return (false, 0, rem.duration, rem.amplitude)
+        }
+        return (false, 0, 0, 0)
+    }
+
+    func remainingSettleRequirement(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> (duration: TimeInterval, amplitude: CGFloat)? {
+        guard settlePeakAmplitude > 0 else { return nil }
+        let remaining = settleDeadlineMonotonic - now
+        if remaining > 0.005,
+           imageView.layer?.animation(forKey: Self.launchBounceSettleAnimKey) != nil {
+            return (remaining, settlePeakAmplitude)
+        }
+        settleDeadlineMonotonic = 0
+        settlePeakAmplitude = 0
+        return nil
+    }
+
+    func hasBounceAnimation(forKey key: String) -> (icon: Bool, badge: Bool) {
+        (imageView.layer?.animation(forKey: key) != nil, badgeLayer.animation(forKey: key) != nil)
+    }
+
+    func installBounceAnimationForTesting(_ anim: CAAnimation, forKey key: String) {
+        imageView.layer?.add(anim, forKey: key)
+        badgeLayer.add(anim, forKey: key)
+    }
+
+    /// Cancels only launch-bounce and settle animations while leaving normal click tap feedback intact
+    /// (used when the user turns off "Animate opening applications" so clicks on already-running apps stay crisp).
+    func cancelLaunchBounceAnimationsImmediately() {
+        activeLaunchBounceToken = nil
+        activeLaunchBounceAmplitude = 0
+        settleDeadlineMonotonic = 0
+        settlePeakAmplitude = 0
+        imageView.layer?.removeAnimation(forKey: Self.launchBounceAnimKey)
+        badgeLayer.removeAnimation(forKey: Self.launchBounceAnimKey)
+        imageView.layer?.removeAnimation(forKey: Self.launchBounceSettleAnimKey)
+        badgeLayer.removeAnimation(forKey: Self.launchBounceSettleAnimKey)
+    }
+
+    func cancelAllBounceAnimationsImmediately() {
+        cancelLaunchBounceAnimationsImmediately()
+        imageView.layer?.removeAnimation(forKey: Self.clickBounceAnimKey)
+        badgeLayer.removeAnimation(forKey: Self.clickBounceAnimKey)
+    }
+
+    @discardableResult
+    func stopLaunchBounce(animated: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard animated else {
+            let hadAny = (activeLaunchBounceToken != nil) || (settlePeakAmplitude > 0)
+            cancelAllBounceAnimationsImmediately()
+            return hadAny
+        }
+        guard activeLaunchBounceToken != nil else { return false }
+        let keyPath = activeLaunchBounceKeyPath
+        let maxAmp = max(activeLaunchBounceAmplitude, 1.0)
+        let rawOffset: CGFloat
+        if let pres = imageView.layer?.presentation() {
+            rawOffset = (keyPath == "transform.translation.x") ? pres.transform.m41 : pres.transform.m42
+        } else {
+            rawOffset = 0
+        }
+
+        activeLaunchBounceToken = nil
+        activeLaunchBounceAmplitude = 0
+        imageView.layer?.removeAnimation(forKey: Self.launchBounceAnimKey)
+        badgeLayer.removeAnimation(forKey: Self.launchBounceAnimKey)
+        imageView.layer?.removeAnimation(forKey: Self.launchBounceSettleAnimKey)
+        badgeLayer.removeAnimation(forKey: Self.launchBounceSettleAnimKey)
+
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+           rawOffset.isFinite,
+           abs(rawOffset) > 0.5 {
+            let clamped = min(max(rawOffset, -maxAmp), maxAmp)
+            settlePeakAmplitude = max(abs(clamped), maxAmp)
+            settleDeadlineMonotonic = now + DockLaunchBounceMath.settleDuration + DockLaunchBounceMath.headroomCollapseGrace
+            imageView.layer?.add(
+                DockLaunchBounceMath.makeSettleAnimation(keyPath: keyPath, fromOffset: clamped),
+                forKey: Self.launchBounceSettleAnimKey
+            )
+            badgeLayer.add(
+                DockLaunchBounceMath.makeSettleAnimation(keyPath: keyPath, fromOffset: clamped),
+                forKey: Self.launchBounceSettleAnimKey
+            )
+            return true
+        }
+        settleDeadlineMonotonic = 0
+        settlePeakAmplitude = 0
+        return false
+    }
+
     private func animateClickBounce() {
         // Fork tweak: no click bounce, by user preference.
     }
 
     override func mouseDown(with event: NSEvent) {
+        (window as? DockBarPanel)?.cancelPendingRootFolderHover()
+        DockContextMenuController.shared.cancelPending()
+        WindowPreviewController.shared.dismiss(animated: false)
         if event.modifierFlags.contains(.control) {
             rightMouseDown(with: event)
             return
@@ -894,34 +1086,96 @@ final class DockTileView: NSView {
                 FolderStackController.shared.dismiss(animated: false)
             }
         }
-        animateClickBounce()
         HoverBubbleController.shared.hide()
-        activateItem(withModifiers: event.modifierFlags)
+        activateItem(withModifiers: event.modifierFlags, allowTapFeedback: true)
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        (window as? DockBarPanel)?.cancelPendingRootFolderHover()
+        DockContextMenuController.shared.cancelPending()
         HoverBubbleController.shared.hide()
+        WindowPreviewController.shared.dismiss(animated: false)
         FolderStackController.shared.dismiss(animated: false)
         let barPanel = window as? DockBarPanel
+
+        let runningApp: NSRunningApplication?
+        let includeFileActions: Bool
+        switch item.kind {
+        case .finder:
+            runningApp = DockModelReader.resolveRunningApplication(for: item)
+            includeFileActions = false
+        case .application:
+            runningApp = DockModelReader.resolveRunningApplication(for: item)
+            includeFileActions = true
+        case .directoryOrFile, .trash, .separator, .spacer:
+            runningApp = nil
+            includeFileActions = false
+        }
+
+        if let barPanel,
+           let runningApp,
+           DockContextMenuController.shared.isEligibleForAsyncIntrospection(kind: item.kind, runningApp: runningApp) {
+            DockContextMenuController.shared.fetchAndPresent(
+                for: self,
+                barPanel: barPanel,
+                runningApp: runningApp,
+                appName: item.label,
+                includeFileActions: includeFileActions
+            ) { [weak self] snapshot, liveRunningApp in
+                guard let self else { return NSMenu() }
+                return self.buildContextMenu(appSnapshot: snapshot, preResolvedRunningApp: .some(liveRunningApp))
+            }
+            return
+        }
+
         barPanel?.isContextMenuOpen = true
         defer { barPanel?.isContextMenuOpen = false }
-        let menu = buildContextMenu()
+        let menu = buildContextMenu(appSnapshot: nil, preResolvedRunningApp: .some(runningApp))
         NSMenu.popUpContextMenu(menu, with: event, for: self)
     }
 
     // MARK: - Actions
 
-    private func activateItem(withModifiers flags: NSEvent.ModifierFlags) {
+    private func activateItem(withModifiers flags: NSEvent.ModifierFlags, allowTapFeedback: Bool = false) {
         let cleanMods = flags
             .intersection(.deviceIndependentFlagsMask)
             .subtracting([.capsLock, .numericPad, .function])
 
         switch item.kind {
         case .finder:
+            if allowTapFeedback { animateClickBounce() }
             openFinder(withModifiers: cleanMods)
 
         case .application(let bundleID, let url):
-            let running = DockModelReader.findRunningApplication(bundleID: bundleID, url: url)
+            let isExplicitRunningInstance = item.id.hasPrefix("running-")
+            let running = DockModelReader.resolveRunningApplication(for: item)
+            let expectedLaunchDate = running?.launchDate
+            // If an explicit unpinned running instance (`running-<pid>-...`) has already terminated or had
+            // its PID recycled, abort cleanly instead of relaunching or activating a sibling instance.
+            if isExplicitRunningInstance && running == nil {
+                MultiScreenController.shared.refreshAll(forceLayout: false)
+                return
+            }
+
+            let isAnimateOpeningEnabled = DockSettings.shared.animateOpeningApplications
+            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            let willLaunchBounce = DockLaunchBounceMath.shouldStartLaunchBounce(
+                kind: item.kind,
+                isAlreadyRunning: running != nil,
+                modifiers: cleanMods,
+                isEnabled: isAnimateOpeningEnabled,
+                reduceMotion: reduceMotion
+            )
+            let isNonRunningAppLaunch = (running == nil) && !cleanMods.contains(.command) && !cleanMods.contains(.control)
+            if allowTapFeedback && DockLaunchBounceMath.shouldRunTapClickBounce(
+                willStartLaunchBounce: willLaunchBounce,
+                isNonRunningAppLaunch: isNonRunningAppLaunch,
+                isAnimateOpeningEnabled: isAnimateOpeningEnabled,
+                reduceMotion: reduceMotion
+            ) {
+                animateClickBounce()
+            }
+
             let performStandardClick = { [weak running] in
                 let action = DockLayoutMath.planApplicationClick(
                     plistURL: url,
@@ -940,8 +1194,49 @@ final class DockTileView: NSView {
                     running?.hide()
 
                 case .reopenAndActivate(let targetURL, let unhideFirst, let hidesOthers):
+                    if let running {
+                        switch DockModelReader.resolveInstanceState(for: running, expectedLaunchDate: expectedLaunchDate) {
+                        case .unavailable:
+                            // Process vanished or PID was recycled between resolution and click dispatch:
+                            // abort cleanly rather than silently opening a sibling instance or relaunching.
+                            MultiScreenController.shared.refreshAll(forceLayout: false)
+                            return
+                        case .ambiguous:
+                            if unhideFirst {
+                                running.unhide()
+                            }
+                            let activated: Bool
+                            if #available(macOS 14.0, *) {
+                                NSApp.yieldActivation(to: running)
+                                activated = running.activate()
+                            } else {
+                                activated = running.activate(options: [.activateIgnoringOtherApps])
+                            }
+                            if activated && hidesOthers {
+                                for other in NSWorkspace.shared.runningApplications
+                                where other.activationPolicy == .regular && other != running && !other.isTerminated {
+                                    other.hide()
+                                }
+                            }
+                            return
+                        case .unique:
+                            break
+                        }
+                    } else if isExplicitRunningInstance {
+                        MultiScreenController.shared.refreshAll(forceLayout: false)
+                        return
+                    }
                     if unhideFirst {
                         running?.unhide()
+                    }
+                    let launchBounceToken: UInt64?
+                    if willLaunchBounce && running == nil {
+                        launchBounceToken = DockLaunchBounceCoordinator.shared.beginLaunch(
+                            bundleID: bundleID,
+                            url: targetURL
+                        )
+                    } else {
+                        launchBounceToken = nil
                     }
                     // Always route through LaunchServices (`openApplication`) with `createsNewApplicationInstance = false`
                     // rather than bare `NSRunningApplication.activate()`:
@@ -953,9 +1248,19 @@ final class DockTileView: NSView {
                     config.activates = true
                     config.createsNewApplicationInstance = false
                     config.hidesOthers = hidesOthers
-                    NSWorkspace.shared.openApplication(at: targetURL, configuration: config) { [weak running] _, err in
-                        guard err != nil else { return }
+                    NSWorkspace.shared.openApplication(at: targetURL, configuration: config) { [weak running] launchedApp, err in
                         DispatchQueue.main.async {
+                            if let token = launchBounceToken {
+                                DockLaunchBounceCoordinator.shared.handleOpenCompletion(
+                                    token: token,
+                                    errorPresent: err != nil,
+                                    runningPID: launchedApp?.processIdentifier,
+                                    isFinishedLaunching: launchedApp?.isFinishedLaunching,
+                                    isActive: launchedApp?.isActive,
+                                    isTerminated: launchedApp?.isTerminated
+                                )
+                            }
+                            guard err != nil else { return }
                             if let running = running, !running.isTerminated {
                                 running.unhide()
                                 _ = running.activate(options: [.activateAllWindows])
@@ -980,6 +1285,7 @@ final class DockTileView: NSView {
             performStandardClick()
 
         case .directoryOrFile(let url, let isDir, let stackCfg):
+            if allowTapFeedback { animateClickBounce() }
             if cleanMods.contains(.command) {
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             } else if isDir && !cleanMods.contains(.option) {
@@ -991,6 +1297,7 @@ final class DockTileView: NSView {
             }
 
         case .trash:
+            if allowTapFeedback { animateClickBounce() }
             openTrash()
 
         case .separator, .spacer:
@@ -1036,13 +1343,32 @@ final class DockTileView: NSView {
 
     // MARK: - Context Menu
 
-    private func buildContextMenu() -> NSMenu {
+    private func buildContextMenu(
+        appSnapshot: DockContextMenuSnapshot? = nil,
+        preResolvedRunningApp: NSRunningApplication?? = nil
+    ) -> NSMenu {
         let menu = NSMenu(title: item.label)
         menu.autoenablesItems = false
 
         let isSandboxed = DockSettings.effectiveIsSandboxed
         switch item.kind {
         case .finder:
+            let finderApp: NSRunningApplication?
+            if let pre = preResolvedRunningApp {
+                finderApp = pre.flatMap { $0.isTerminated ? nil : $0 }
+            } else {
+                finderApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
+            }
+            if let snapshot = appSnapshot,
+               let finderApp,
+               DockContextMenuController.shared.populateAppSpecificSections(
+                   into: menu,
+                   snapshot: snapshot,
+                   runningApp: finderApp,
+                   appName: "Finder"
+               ) {
+                menu.addItem(.separator())
+            }
             if !isSandboxed {
                 let newWin = NSMenuItem(title: L10n.newFinderWindow, action: #selector(ctxNewFinderWindow), keyEquivalent: "")
                 newWin.target = self
@@ -1054,6 +1380,25 @@ final class DockTileView: NSView {
             }
 
         case .application(let bundleID, let url):
+            // Reuse the pre-resolved NSRunningApplication from rightMouseDown (even when nil) so we never
+            // invoke findRunningApplication twice on the main thread.
+            let running: NSRunningApplication?
+            if let pre = preResolvedRunningApp {
+                running = pre.flatMap { $0.isTerminated ? nil : $0 }
+            } else {
+                running = DockModelReader.findRunningApplication(bundleID: bundleID, url: url)
+            }
+            if let snapshot = appSnapshot,
+               let running,
+               DockContextMenuController.shared.populateAppSpecificSections(
+                   into: menu,
+                   snapshot: snapshot,
+                   runningApp: running,
+                   appName: item.label
+               ) {
+                menu.addItem(.separator())
+            }
+
             let openItem = NSMenuItem(title: item.isRunning ? L10n.showApp(item.label) : L10n.openApp(item.label), action: #selector(ctxOpenPrimary), keyEquivalent: "")
             openItem.target = self
             menu.addItem(openItem)
@@ -1063,7 +1408,7 @@ final class DockTileView: NSView {
             reveal.target = self
             menu.addItem(reveal)
 
-            if let running = DockModelReader.findRunningApplication(bundleID: bundleID, url: url) {
+            if let running {
                 menu.addItem(.separator())
                 let hideItem = NSMenuItem(title: running.isHidden ? L10n.showSingle : L10n.hideSingle, action: #selector(ctxToggleHideApp(_:)), keyEquivalent: "")
                 hideItem.representedObject = running
@@ -1109,6 +1454,11 @@ final class DockTileView: NSView {
                     sItem.state = (DockSettings.shared.folderStackStyle == pref) ? .on : .off
                     styleSubmenu.addItem(sItem)
                 }
+                styleSubmenu.addItem(.separator())
+                let hoverRootItem = NSMenuItem(title: L10n.stackHoverOpensRoot, action: #selector(ctxToggleHoverOpensFolderStacks), keyEquivalent: "")
+                hoverRootItem.target = self
+                hoverRootItem.state = DockSettings.shared.hoverOpensFolderStacks ? .on : .off
+                styleSubmenu.addItem(hoverRootItem)
                 let styleParent = NSMenuItem(title: L10n.stackStyleMenu, action: nil, keyEquivalent: "")
                 styleParent.submenu = styleSubmenu
                 menu.addItem(styleParent)
@@ -1189,6 +1539,10 @@ final class DockTileView: NSView {
         }
     }
 
+    @objc private func ctxToggleHoverOpensFolderStacks() {
+        DockSettings.shared.hoverOpensFolderStacks.toggle()
+    }
+
     @objc private func ctxNewFinderWindow() {
         let script = "tell application \"Finder\" to make new Finder window to home\ntell application \"Finder\" to activate"
         if let ascript = NSAppleScript(source: script) {
@@ -1205,18 +1559,37 @@ final class DockTileView: NSView {
 
     @objc private func ctxToggleHideApp(_ sender: NSMenuItem) {
         guard let app = sender.representedObject as? NSRunningApplication else { return }
-        if app.isHidden {
-            app.unhide()
-            if let appURL = app.bundleURL {
-                let config = NSWorkspace.OpenConfiguration()
-                config.activates = true
-                config.createsNewApplicationInstance = false
-                NSWorkspace.shared.openApplication(at: appURL, configuration: config, completionHandler: nil)
+        let state = DockModelReader.resolveInstanceState(for: app, expectedLaunchDate: app.launchDate)
+        switch state {
+        case .unavailable:
+            MultiScreenController.shared.refreshAll(forceLayout: false)
+            return
+        case .ambiguous:
+            if app.isHidden {
+                app.unhide()
+                if #available(macOS 14.0, *) {
+                    NSApp.yieldActivation(to: app)
+                    _ = app.activate()
+                } else {
+                    _ = app.activate(options: [.activateIgnoringOtherApps])
+                }
             } else {
-                _ = app.activate(options: [.activateAllWindows])
+                app.hide()
             }
-        } else {
-            app.hide()
+        case .unique:
+            if app.isHidden {
+                app.unhide()
+                if let appURL = app.bundleURL {
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = true
+                    config.createsNewApplicationInstance = false
+                    NSWorkspace.shared.openApplication(at: appURL, configuration: config, completionHandler: nil)
+                } else {
+                    _ = app.activate(options: [.activateAllWindows])
+                }
+            } else {
+                app.hide()
+            }
         }
     }
 
@@ -1323,7 +1696,7 @@ final class DockTileView: NSView {
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
         setDragTargetHighlight(false)
-        (window as? DockBarPanel)?.endDragDestinationAndResync()
+        (window as? DockBarPanel)?.scheduleDragDestinationEnd()
     }
 
     override func concludeDragOperation(_ sender: NSDraggingInfo?) {
@@ -1419,7 +1792,7 @@ final class DockTileView: NSView {
         }
     }
 
-    private static func presentDragErrorAlert(title: String, details: [String]) {
+    static func presentDragErrorAlert(title: String, details: [String]) {
         NSSound.beep()
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
@@ -2159,8 +2532,14 @@ final class ClippedPassthroughRootView: NSView {
         if let container = tilesContainerView {
             let ptInTiles = sliding.convert(ptInSliding, to: container)
             for sub in container.subviews {
-                if sub is DockTileView, sub.frame.contains(ptInTiles) {
-                    return sub
+                if let tile = sub as? DockTileView {
+                    if tile.frame.contains(ptInTiles) {
+                        return tile
+                    }
+                    if (tile.isLaunchBouncing || tile.isLaunchBounceSettling),
+                       tile.livePresentedIconFrameInSuperview.contains(ptInTiles) {
+                        return tile
+                    }
                 }
             }
         }
@@ -2195,21 +2574,76 @@ final class DockBarPanel: NSPanel {
         case spacer
     }
 
-    var isContextMenuOpen = false {
-        didSet {
+    private var isPendingContextMenuFetch = false
+    private var isContextMenuModalPresented = false
+
+    var isContextMenuOpen: Bool {
+        get { isPendingContextMenuFetch || isContextMenuModalPresented }
+        set {
+            let oldValue = isContextMenuOpen
+            isContextMenuModalPresented = newValue
             if oldValue != isContextMenuOpen {
                 syncMousePassthrough(at: NSEvent.mouseLocation)
             }
         }
     }
+
+    func setPendingContextMenuFetch(_ pending: Bool) {
+        let oldValue = isContextMenuOpen
+        isPendingContextMenuFetch = pending
+        if oldValue != isContextMenuOpen {
+            syncMousePassthrough(at: NSEvent.mouseLocation)
+        }
+    }
+
+    func transitionPendingContextMenuToModal() {
+        let oldValue = isContextMenuOpen
+        isPendingContextMenuFetch = false
+        isContextMenuModalPresented = true
+        if oldValue != isContextMenuOpen {
+            syncMousePassthrough(at: NSEvent.mouseLocation)
+        }
+    }
+
+    func finishModalContextMenu() {
+        let oldValue = isContextMenuOpen
+        isContextMenuModalPresented = false
+        if oldValue != isContextMenuOpen {
+            syncMousePassthrough(at: NSEvent.mouseLocation)
+        }
+    }
     var isFolderStackOpen = false {
         didSet {
             if oldValue != isFolderStackOpen {
+                if isFolderStackOpen {
+                    // Smoothly settle any active magnification wave so the clicked/hovered folder tile
+                    // never freezes magnified or glitches when the stack later closes.
+                    HoverBubbleController.shared.hide()
+                    WindowPreviewController.shared.dismiss(animated: false)
+                    isPointerHoveringBar = false
+                    targetWaveEnvelope = 0.0
+                    ensureEnvelopeTimerIfNeeded()
+                } else {
+                    cancelPendingRootFolderHover()
+                }
                 syncMousePassthrough(at: NSEvent.mouseLocation)
+                MultiScreenController.shared.refreshMouseMonitorState()
             }
         }
     }
-    var hasActivePopup: Bool { isContextMenuOpen || isFolderStackOpen }
+    var isWindowPreviewOpen = false {
+        didSet {
+            if oldValue != isWindowPreviewOpen {
+                if isWindowPreviewOpen {
+                    HoverBubbleController.shared.hide()
+                }
+                syncMousePassthrough(at: NSEvent.mouseLocation)
+                MultiScreenController.shared.refreshMouseMonitorState()
+            }
+        }
+    }
+    var hasActivePopup: Bool { isContextMenuOpen || isFolderStackOpen || isWindowPreviewOpen || isDragDestinationActive }
+    private var hasBlockingPopup: Bool { isContextMenuOpen || isFolderStackOpen }
     private var isDragDestinationActive = false
     private var isPointerHoveringBar = false
     private(set) weak var assignedScreen: NSScreen?
@@ -2223,14 +2657,63 @@ final class DockBarPanel: NSPanel {
     }
 
     deinit {
+        cancelPendingRootFolderHover()
+        launchBounceHeadroomCollapseWorkItem?.cancel()
+        deferredDragEndWorkItem?.cancel()
+        stopLaunchBouncePassthroughTimer()
         removeActiveHoverMonitors()
         stopEnvelopeTimer()
     }
 
     func tearDown() {
+        cancelPendingRootFolderHover()
+        deferredDragEndWorkItem?.cancel()
+        deferredDragEndWorkItem = nil
+        deferredContentUpdate = nil
+        stopLaunchBouncePassthroughTimer()
+        stopVisualLaunchBounces(animated: false, cancelClickTapToo: true)
+        DockContextMenuController.shared.cancelPending(for: self)
+        if isWindowPreviewOpen {
+            WindowPreviewController.shared.dismiss(animated: false)
+        } else {
+            WindowPreviewController.shared.cancelPendingHover(for: self)
+        }
         conceal(animated: false)
         removeActiveHoverMonitors()
         stopEnvelopeTimer()
+    }
+
+    func visibleBarScreenRect() -> NSRect {
+        let rectInWin = slidingContainer.convert(backgroundView.frame, to: nil)
+        return convertToScreen(rectInWin)
+    }
+
+    /// Resolves the hovered Dock tile using the same bezel-edge remapping as `ClippedPassthroughRootView.hitTest`,
+    /// so pointers pressed flush against the physical bottom/left/right screen edge stay matched cleanly.
+    func hoveredTile(atScreenPoint screenPoint: NSPoint) -> DockTileView? {
+        guard isRevealed, isVisible else { return nil }
+        let winPt = convertPoint(fromScreen: screenPoint)
+        let ptInSliding = slidingContainer.convert(winPt, from: nil)
+        let ptInTiles = slidingContainer.convert(ptInSliding, to: itemsContainer)
+        for elem in renderedElements {
+            if case .tile(let tileView) = elem, tileView.frame.contains(ptInTiles) {
+                return tileView
+            }
+        }
+        if let mapped = DockLayoutMath.mappedHitPointForBezel(
+            pointInSliding: ptInSliding,
+            barFrame: backgroundView.frame,
+            edge: currentEdge,
+            edgeMargin: DockSettings.shared.bottomMargin
+        ), mapped != ptInSliding {
+            let mappedInTiles = slidingContainer.convert(mapped, to: itemsContainer)
+            for elem in renderedElements {
+                if case .tile(let tileView) = elem, tileView.frame.contains(mappedInTiles) {
+                    return tileView
+                }
+            }
+        }
+        return nil
     }
 
     private let maxWaveSideHeadroom: CGFloat = 58
@@ -2239,16 +2722,359 @@ final class DockBarPanel: NSPanel {
     private let idleTopHeadroom: CGFloat = 3
 
     private(set) var isWindowExpandedForWave: Bool = false
+    private(set) var hasActiveLaunchBounce: Bool = false
+    private var activeLaunchBounceAmplitude: CGFloat = 0
+    private var launchBounceHeadroomCollapseWorkItem: DispatchWorkItem?
+    private var launchBouncePassthroughTimer: Timer?
+    private var deferredDragEndWorkItem: DispatchWorkItem?
+    private var deferredContentUpdate: (items: [DockItem], screen: NSScreen, forceLayout: Bool)?
+    private var needsDeferredWindowFrameSync: Bool = false
+    private var isWindowExpanded: Bool { isWindowExpandedForWave || hasActiveLaunchBounce }
+    private var canMutateGeometryNow: Bool {
+        DockLaunchBounceMath.canMutatePanelGeometry(
+            isDragDestinationActive: isDragDestinationActive,
+            isFolderStackDraggingFile: FolderStackController.shared.isDraggingFile
+        )
+    }
     private var activeSideHeadroom: CGFloat { isWindowExpandedForWave ? maxWaveSideHeadroom : idleSideHeadroom }
-    private var activeTopHeadroom: CGFloat { isWindowExpandedForWave ? topHeadroom : idleTopHeadroom }
-    var needsActiveHoverTracking: Bool { isWindowExpandedForWave || isPointerHoveringBar }
+    private var activeTopHeadroom: CGFloat {
+        DockLaunchBounceMath.effectiveTopHeadroom(
+            idleTopHeadroom: idleTopHeadroom,
+            waveTopHeadroom: topHeadroom,
+            isWaveExpanded: isWindowExpandedForWave,
+            isLaunchBounceActive: hasActiveLaunchBounce,
+            bounceAmplitude: activeLaunchBounceAmplitude
+        )
+    }
+    var needsActiveHoverTracking: Bool { isWindowExpanded || isPointerHoveringBar || isFolderStackOpen || isWindowPreviewOpen }
+
+    private func updateLaunchBouncePassthroughTimer() {
+        let shouldRun = isRevealed && hasActiveLaunchBounce && canMutateGeometryNow
+        if shouldRun {
+            guard launchBouncePassthroughTimer == nil else { return }
+            let timer = Timer(timeInterval: DockLaunchBounceMath.passthroughSyncInterval, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.isRevealed, self.hasActiveLaunchBounce else {
+                        self?.stopLaunchBouncePassthroughTimer()
+                        return
+                    }
+                    guard self.canMutateGeometryNow else { return }
+                    self.syncLaunchBouncePassthroughOnly(at: NSEvent.mouseLocation)
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            launchBouncePassthroughTimer = timer
+        } else {
+            stopLaunchBouncePassthroughTimer()
+        }
+    }
+
+    /// Re-evaluates `ignoresMouseEvents` for a stationary pointer while a launch bounce or settle moves
+    /// an icon through the expanded headroom — without triggering hover-wave bloom oscillation.
+    private func syncLaunchBouncePassthroughOnly(at screenPoint: NSPoint) {
+        guard isRevealed, isVisible, hasActiveLaunchBounce, canMutateGeometryNow else { return }
+        let inFrame = frame.contains(screenPoint)
+        let insideDock: Bool
+        if inFrame {
+            let winPt = convertPoint(fromScreen: screenPoint)
+            let ptInSliding = slidingContainer.convert(winPt, from: nil)
+            insideDock = evaluatePointerInSliding(ptInSliding).inside
+        } else {
+            insideDock = false
+        }
+        let shouldIgnore = DockLaunchBounceMath.shouldPanelIgnoreMouseEvents(
+            isRevealed: isRevealed,
+            isModalContextMenuOpen: isContextMenuModalPresented,
+            isDragActive: !canMutateGeometryNow,
+            isWindowExpanded: isWindowExpanded,
+            pointerInPanelFrame: inFrame,
+            isInsideInteractiveDock: insideDock
+        )
+        if ignoresMouseEvents != shouldIgnore {
+            ignoresMouseEvents = shouldIgnore
+        }
+    }
+
+    private func stopLaunchBouncePassthroughTimer() {
+        launchBouncePassthroughTimer?.invalidate()
+        launchBouncePassthroughTimer = nil
+    }
+
+    func containsApplicationTile(bundleID: String?, url: URL) -> Bool {
+        let identity = DockLaunchBounceMath.LaunchIdentity(bundleID: bundleID, url: url)
+        for elem in renderedElements {
+            if case .tile(let tileView) = elem,
+               let tileIdentity = tileView.cachedLaunchIdentity,
+               DockLaunchBounceMath.matches(identity: identity, other: tileIdentity) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func syncLaunchBounceAnimations() {
+        guard isRevealed else {
+            stopVisualLaunchBounces(animated: false, cancelClickTapToo: true)
+            return
+        }
+
+        let isEnabled = DockSettings.shared.animateOpeningApplications
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if reduceMotion {
+            // Cancel all visual layer motion immediately even during an active drag; physical window
+            // geometry remains safely frozen until the drag ends (Codex P2-04).
+            stopVisualLaunchBounces(animated: false, cancelClickTapToo: true)
+            return
+        }
+        if !isEnabled {
+            // Stop launch bounce/settle immediately without cutting off normal clickBounce tap feedback
+            // on already-running apps or folders (Codex P3-05).
+            stopVisualLaunchBounces(animated: false, cancelClickTapToo: false)
+            return
+        }
+
+        // Freeze BOTH panel geometry and new bounce layers during active CoreDrag or FolderStack drag
+        // so drop targets never shift, clip, or cancel mid-drag (reconciled once drag finishes).
+        guard canMutateGeometryNow else {
+            needsDeferredWindowFrameSync = true
+            return
+        }
+
+        let coordinator = DockLaunchBounceCoordinator.shared
+        let now = ProcessInfo.processInfo.systemUptime
+
+        var tileDescriptors: [DockLaunchBounceCoordinator.TileDescriptor] = []
+        tileDescriptors.reserveCapacity(renderedElements.count)
+        for (idx, elem) in renderedElements.enumerated() {
+            if case .tile(let tileView) = elem {
+                tileDescriptors.append(.init(
+                    index: idx,
+                    identity: tileView.cachedLaunchIdentity,
+                    itemID: tileView.item.id,
+                    runningAppPID: tileView.item.runningAppPID
+                ))
+            }
+        }
+        let assignedBounces = coordinator.resolveActiveBounces(forTiles: tileDescriptors)
+
+        var maxActiveBounceAmp: CGFloat = 0
+        var maxRemainingSettleDuration: TimeInterval = 0
+        var maxRemainingSettleAmp: CGFloat = 0
+
+        for (idx, elem) in renderedElements.enumerated() {
+            if case .tile(let tileView) = elem {
+                let activeBounce = assignedBounces[idx]
+                let result = tileView.applyLaunchBounce(
+                    bounce: activeBounce,
+                    edge: currentEdge,
+                    isEnabled: isEnabled,
+                    reduceMotion: reduceMotion,
+                    now: now
+                )
+                if result.isBouncing {
+                    maxActiveBounceAmp = max(maxActiveBounceAmp, result.amplitude)
+                }
+                if result.remainingSettleDuration > 0 {
+                    maxRemainingSettleDuration = max(maxRemainingSettleDuration, result.remainingSettleDuration)
+                    maxRemainingSettleAmp = max(maxRemainingSettleAmp, result.remainingSettleAmplitude)
+                }
+            }
+        }
+
+        let resolution = DockLaunchBounceMath.resolveHeadroom(
+            activeBounceMaxAmplitude: maxActiveBounceAmp,
+            remainingSettleDuration: maxRemainingSettleDuration,
+            remainingSettleAmplitude: maxRemainingSettleAmp,
+            reduceMotion: reduceMotion
+        )
+
+        if resolution.shouldExpand {
+            if let delay = resolution.collapseAfterSeconds {
+                // Keep existing headroom intact through the full settle duration even if a 40 ms
+                // debounced refreshAll() runs mid-settle!
+                applyLaunchBounceHeadroom(active: true, amplitude: max(activeLaunchBounceAmplitude, resolution.amplitude))
+                launchBounceHeadroomCollapseWorkItem?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.launchBounceHeadroomCollapseWorkItem = nil
+                    self.syncLaunchBounceAnimations()
+                }
+                launchBounceHeadroomCollapseWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            } else {
+                launchBounceHeadroomCollapseWorkItem?.cancel()
+                launchBounceHeadroomCollapseWorkItem = nil
+                applyLaunchBounceHeadroom(active: true, amplitude: resolution.amplitude)
+            }
+        } else {
+            launchBounceHeadroomCollapseWorkItem?.cancel()
+            launchBounceHeadroomCollapseWorkItem = nil
+            applyLaunchBounceHeadroom(active: false, amplitude: 0)
+        }
+    }
+
+    private func stopVisualLaunchBounces(animated: Bool, cancelClickTapToo: Bool = true) {
+        launchBounceHeadroomCollapseWorkItem?.cancel()
+        launchBounceHeadroomCollapseWorkItem = nil
+        for elem in renderedElements {
+            if case .tile(let tileView) = elem {
+                if animated {
+                    tileView.stopLaunchBounce(animated: true)
+                } else if cancelClickTapToo {
+                    tileView.cancelAllBounceAnimationsImmediately()
+                } else {
+                    tileView.cancelLaunchBounceAnimationsImmediately()
+                }
+            }
+        }
+        if !animated {
+            applyLaunchBounceHeadroom(active: false, amplitude: 0)
+        }
+    }
+
+    private func applyLaunchBounceHeadroom(active: Bool, amplitude: CGFloat) {
+        // Guard BEFORE mutating logical state so logical headroom and physical window frame
+        // never diverge during a CoreDrag / FolderStack drag session (except during conceal/tearDown).
+        if isRevealed && !canMutateGeometryNow {
+            needsDeferredWindowFrameSync = true
+            updateLaunchBouncePassthroughTimer()
+            return
+        }
+        let targetAmp = active ? amplitude : 0
+        let changed = (hasActiveLaunchBounce != active) || (abs(activeLaunchBounceAmplitude - targetAmp) > 0.25)
+        guard changed else {
+            updateLaunchBouncePassthroughTimer()
+            return
+        }
+        hasActiveLaunchBounce = active
+        activeLaunchBounceAmplitude = targetAmp
+        needsDeferredWindowFrameSync = false
+        updateLaunchBouncePassthroughTimer()
+
+        guard let screen = assignedScreen else { return }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        positionWindowFrame(on: screen)
+        if isRevealed && isVisible {
+            slidingContainer.frame.origin = revealedSlidingOrigin()
+        }
+        renderCurrentWaveFrame()
+        CATransaction.commit()
+        if isRevealed && isVisible {
+            syncMousePassthrough(at: NSEvent.mouseLocation)
+        }
+        MultiScreenController.shared.refreshMouseMonitorState()
+    }
+
+    private var rootFolderHoverWorkItem: DispatchWorkItem?
+    private var pendingRootFolderHoverKey: String?
+
+    func cancelPendingRootFolderHover() {
+        rootFolderHoverWorkItem?.cancel()
+        rootFolderHoverWorkItem = nil
+        pendingRootFolderHoverKey = nil
+        FolderStackController.shared.cancelPendingHoverPresentation(for: self)
+    }
+
+    private func folderTile(atScreenPoint screenPoint: NSPoint) -> (tile: DockTileView, url: URL, config: DockFolderStackConfig?)? {
+        guard isRevealed, isVisible else { return nil }
+        let winPt = convertPoint(fromScreen: screenPoint)
+        for elem in renderedElements {
+            if case .tile(let tileView) = elem,
+               case .directoryOrFile(let url, let isDir, let stackCfg) = tileView.item.kind,
+               isDir {
+                let ptInTile = tileView.convert(winPt, from: nil)
+                if tileView.bounds.contains(ptInTile) {
+                    return (tileView, url, stackCfg)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func evaluateRootFolderHover(at screenPoint: NSPoint, isSwitchingOpenStack: Bool) {
+        guard isRevealed,
+              !isContextMenuOpen,
+              !isDragDestinationActive,
+              !FolderStackController.shared.isDraggingFile else {
+            cancelPendingRootFolderHover()
+            return
+        }
+        guard isSwitchingOpenStack || DockSettings.shared.hoverOpensFolderStacks else {
+            cancelPendingRootFolderHover()
+            return
+        }
+        guard let hit = folderTile(atScreenPoint: screenPoint) else {
+            cancelPendingRootFolderHover()
+            return
+        }
+        if FolderStackController.shared.isPresented(for: hit.url, on: self) {
+            cancelPendingRootFolderHover()
+            return
+        }
+        let hoverKey = hit.url.standardizedFileURL.path
+        if pendingRootFolderHoverKey == hoverKey {
+            return
+        }
+
+        cancelPendingRootFolderHover()
+        pendingRootFolderHoverKey = hoverKey
+        let dwell: TimeInterval = isSwitchingOpenStack ? 0.11 : 0.24
+        let targetTile = hit.tile
+        let targetURL = hit.url
+        let targetConfig = hit.config
+
+        let work = DispatchWorkItem { [weak self, weak targetTile] in
+            guard let self = self,
+                  let targetTile = targetTile,
+                  self.isRevealed,
+                  !self.isContextMenuOpen,
+                  !self.isDragDestinationActive,
+                  !FolderStackController.shared.isDraggingFile else {
+                return
+            }
+            self.rootFolderHoverWorkItem = nil
+
+            let stillEnabled = isSwitchingOpenStack ? self.isFolderStackOpen : (DockSettings.shared.hoverOpensFolderStacks || self.isFolderStackOpen)
+            guard stillEnabled else {
+                self.pendingRootFolderHoverKey = nil
+                return
+            }
+
+            let livePt = NSEvent.mouseLocation
+            let liveWinPt = self.convertPoint(fromScreen: livePt)
+            let ptInTile = targetTile.convert(liveWinPt, from: nil)
+            guard targetTile.bounds.contains(ptInTile) else {
+                self.pendingRootFolderHoverKey = nil
+                return
+            }
+
+            let rectInWin = self.slidingContainer.convert(targetTile.liveIconFrameInSuperview, to: nil)
+            let anchorScreenRect = self.convertToScreen(rectInWin)
+            // Keep `pendingRootFolderHoverKey` active while async directory I/O runs so jittery pointer
+            // moves inside this same tile never re-trigger duplicate reads; leaving the tile cancels it!
+            FolderStackController.shared.presentFromHover(
+                folderURL: targetURL,
+                title: targetTile.item.label,
+                dockConfig: targetConfig,
+                anchorScreenRect: anchorScreenRect,
+                on: self.assignedScreen ?? self.screen,
+                barPanel: self,
+                sourceTile: targetTile,
+                isSwitchingOpenStack: isSwitchingOpenStack
+            )
+        }
+        rootFolderHoverWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + dwell, execute: work)
+    }
 
     private let slidingContainer = NSView()
     private let shadowCarrier = NSView()
     private let backgroundView = NSVisualEffectView()
     private let itemsContainer = NSView()
 
-    private var currentItems: [DockItem] = []
+    private(set) var currentItems: [DockItem] = []
     private var renderedElements: [RenderedBarElement] = []
     private var cachedWaveSlotInputs: [DockLayoutMath.WaveSlotInput] = []
     private var lastStructuralSignature: [String] = []
@@ -2346,6 +3172,7 @@ final class DockBarPanel: NSPanel {
     }
 
     override func mouseDown(with event: NSEvent) {
+        DockContextMenuController.shared.cancelPending()
         if event.modifierFlags.contains(.control) {
             presentDockSettingsMenu(with: event)
             return
@@ -2356,7 +3183,9 @@ final class DockBarPanel: NSPanel {
     private func presentDockSettingsMenu(with event: NSEvent) {
         guard let settingsMenu = AppDelegate.shared?.buildFreshSettingsMenu(includeShortcuts: true),
               let targetView = contentView else { return }
+        DockContextMenuController.shared.cancelPending()
         HoverBubbleController.shared.hide()
+        WindowPreviewController.shared.dismiss(animated: false)
         isContextMenuOpen = true
         defer { isContextMenuOpen = false }
         NSMenu.popUpContextMenu(settingsMenu, with: event, for: targetView)
@@ -2371,6 +3200,15 @@ final class DockBarPanel: NSPanel {
     }
 
     func updateContentAndGeometry(items: [DockItem], on screen: NSScreen, forceLayout: Bool = false) {
+        // Defer ALL structural and geometric mutations while a Finder CoreDrag or FolderStack drag is
+        // active so opening/closing another app mid-drag can never shift drop targets (e.g., Downloads <-> Trash).
+        guard canMutateGeometryNow else {
+            deferredContentUpdate = (items, screen, forceLayout || (deferredContentUpdate?.forceLayout == true))
+            needsDeferredWindowFrameSync = true
+            return
+        }
+        deferredContentUpdate = nil
+
         assignedScreen = screen
         currentEdge = DockSettings.shared.effectiveDockEdge(for: screen)
         applyCollectionBehavior()
@@ -2386,7 +3224,11 @@ final class DockBarPanel: NSPanel {
             if isFolderStackOpen {
                 FolderStackController.shared.dismiss(animated: false)
             }
+            if isWindowPreviewOpen {
+                WindowPreviewController.shared.dismiss(animated: false)
+            }
             HoverBubbleController.shared.hide()
+            stopVisualLaunchBounces(animated: false, cancelClickTapToo: true)
             isWindowExpandedForWave = false
             waveEnvelope = 0.0
             targetWaveEnvelope = 0.0
@@ -2417,6 +3259,7 @@ final class DockBarPanel: NSPanel {
         if isRevealed {
             slidingContainer.frame.origin = revealedSlidingOrigin()
             slidingContainer.alphaValue = 1.0
+            syncLaunchBounceAnimations()
             syncMousePassthrough(at: NSEvent.mouseLocation)
         }
     }
@@ -2462,27 +3305,30 @@ final class DockBarPanel: NSPanel {
 
     // MARK: - 120 Hz Real-Time Cosine Magnification Wave & Precise Click-Through
 
-    private func liveMagnifiedIconFramesInSliding() -> [NSRect] {
-        guard waveEnvelope > 0.01, DockSettings.shared.hoverMagnification else { return [] }
+    private func liveInteractiveIconFramesInSliding() -> [NSRect] {
+        let waveActive = waveEnvelope > 0.01 && DockSettings.shared.hoverMagnification
+        guard waveActive || hasActiveLaunchBounce else { return [] }
         var rects: [NSRect] = []
         rects.reserveCapacity(renderedElements.count)
         for elem in renderedElements {
             if case .tile(let tileView) = elem {
-                rects.append(tileView.liveIconFrameInSuperview)
+                if waveActive || tileView.isLaunchBouncing || tileView.isLaunchBounceSettling {
+                    rects.append(tileView.livePresentedIconFrameInSuperview)
+                }
             }
         }
         return rects
     }
 
     private func evaluatePointerInSliding(_ ptInSliding: NSPoint) -> (inside: Bool, cursorAlongAxis: CGFloat) {
-        let isWaveActive = waveEnvelope > 0.01 && DockSettings.shared.hoverMagnification
+        let hasProtrudingIcons = (waveEnvelope > 0.01 && DockSettings.shared.hoverMagnification) || hasActiveLaunchBounce
         let inside = DockLayoutMath.isPointInsideInteractiveDock(
             pointInSliding: ptInSliding,
             barFrame: backgroundView.frame,
-            magnifiedIconFrames: isWaveActive ? liveMagnifiedIconFramesInSliding() : [],
+            magnifiedIconFrames: hasProtrudingIcons ? liveInteractiveIconFramesInSliding() : [],
             edge: currentEdge,
             edgeMargin: DockSettings.shared.bottomMargin,
-            isWaveActive: isWaveActive
+            isWaveActive: hasProtrudingIcons
         )
         switch currentEdge {
         case .bottom:
@@ -2495,6 +3341,10 @@ final class DockBarPanel: NSPanel {
 
     private func setWindowExpandedForWave(_ expanded: Bool) {
         guard isWindowExpandedForWave != expanded else { return }
+        guard canMutateGeometryNow else {
+            needsDeferredWindowFrameSync = true
+            return
+        }
         isWindowExpandedForWave = expanded
         guard let screen = assignedScreen else { return }
         CATransaction.begin()
@@ -2511,15 +3361,17 @@ final class DockBarPanel: NSPanel {
     /// Keeps the idle Dock panel tightly sized to the visible glass capsule with `ignoresMouseEvents = false`
     /// so Finder drag-and-drop (`CoreDrag`) to Trash/Downloads/Apps works natively on the first pixel while
     /// adjacent window controls (e.g. red Close button) sit completely outside the panel window.
-    /// During the brief 90 ms wave settle while expanded, transparent headroom passes clicks through immediately.
+    /// During the brief 90 ms wave settle or active launch bounce while expanded, transparent headroom passes clicks through immediately.
     func syncMousePassthrough(at screenPoint: NSPoint) {
         guard isRevealed, isVisible else {
+            deferredDragEndWorkItem?.cancel()
+            deferredDragEndWorkItem = nil
             isDragDestinationActive = false
             isPointerHoveringBar = false
             if !ignoresMouseEvents { ignoresMouseEvents = true }
             return
         }
-        if isContextMenuOpen || isDragDestinationActive {
+        if isContextMenuModalPresented || isDragDestinationActive {
             if ignoresMouseEvents { ignoresMouseEvents = false }
             return
         }
@@ -2530,7 +3382,10 @@ final class DockBarPanel: NSPanel {
             if ignoresMouseEvents { ignoresMouseEvents = false }
             return
         }
-        if !isWindowExpandedForWave {
+        if needsDeferredWindowFrameSync || deferredContentUpdate != nil {
+            reconcileDeferredUpdatesAfterDrag()
+        }
+        if !isWindowExpanded {
             // Tight idle window: always accept native clicks & Finder drops; only track hover inside the capsule
             if ignoresMouseEvents { ignoresMouseEvents = false }
             if frame.contains(screenPoint) {
@@ -2538,20 +3393,44 @@ final class DockBarPanel: NSPanel {
                 let ptInSliding = slidingContainer.convert(winPt, from: nil)
                 let eval = evaluatePointerInSliding(ptInSliding)
                 if eval.inside {
-                    if !hasActivePopup {
+                    if !hasBlockingPopup {
                         handlePointerInWindow(winPt, preEvaluated: eval)
+                    } else if isFolderStackOpen && !isContextMenuOpen {
+                        evaluateRootFolderHover(at: screenPoint, isSwitchingOpenStack: true)
                     }
-                } else if isPointerHoveringBar || targetWaveEnvelope > 0 {
+                } else {
+                    cancelPendingRootFolderHover()
+                    if isWindowPreviewOpen {
+                        WindowPreviewController.shared.handlePointerMoved(at: screenPoint, in: self)
+                    } else {
+                        WindowPreviewController.shared.cancelPendingHover(for: self)
+                    }
+                    if isPointerHoveringBar || targetWaveEnvelope > 0 {
+                        handlePointerExitedBar()
+                    }
+                }
+            } else {
+                cancelPendingRootFolderHover()
+                if isWindowPreviewOpen {
+                    WindowPreviewController.shared.handlePointerMoved(at: screenPoint, in: self)
+                } else {
+                    WindowPreviewController.shared.cancelPendingHover(for: self)
+                }
+                if isPointerHoveringBar || targetWaveEnvelope > 0 {
                     handlePointerExitedBar()
                 }
-            } else if isPointerHoveringBar || targetWaveEnvelope > 0 {
-                handlePointerExitedBar()
             }
             return
         }
 
         // Expanded for active magnification wave: exit and pass clicks through immediately when leaving capsule/icons
         if !frame.contains(screenPoint) {
+            cancelPendingRootFolderHover()
+            if isWindowPreviewOpen {
+                WindowPreviewController.shared.handlePointerMoved(at: screenPoint, in: self)
+            } else {
+                WindowPreviewController.shared.cancelPendingHover(for: self)
+            }
             if isPointerHoveringBar || targetWaveEnvelope > 0 {
                 handlePointerExitedBar()
             } else if !ignoresMouseEvents {
@@ -2564,10 +3443,18 @@ final class DockBarPanel: NSPanel {
         let eval = evaluatePointerInSliding(ptInSliding)
         if eval.inside {
             if ignoresMouseEvents { ignoresMouseEvents = false }
-            if !hasActivePopup {
+            if !hasBlockingPopup {
                 handlePointerInWindow(winPt, preEvaluated: eval)
+            } else if isFolderStackOpen && !isContextMenuOpen {
+                evaluateRootFolderHover(at: screenPoint, isSwitchingOpenStack: true)
             }
         } else {
+            cancelPendingRootFolderHover()
+            if isWindowPreviewOpen {
+                WindowPreviewController.shared.handlePointerMoved(at: screenPoint, in: self)
+            } else {
+                WindowPreviewController.shared.cancelPendingHover(for: self)
+            }
             if !ignoresMouseEvents { ignoresMouseEvents = true }
             if isPointerHoveringBar || targetWaveEnvelope > 0 {
                 handlePointerExitedBar()
@@ -2575,8 +3462,42 @@ final class DockBarPanel: NSPanel {
         }
     }
 
+    private func reconcileDeferredUpdatesAfterDrag() {
+        guard canMutateGeometryNow else { return }
+        if let pending = deferredContentUpdate {
+            deferredContentUpdate = nil
+            needsDeferredWindowFrameSync = false
+            if isWindowExpandedForWave && targetWaveEnvelope == 0 && waveEnvelope <= 0.001 {
+                setWindowExpandedForWave(false)
+            }
+            updateContentAndGeometry(items: pending.items, on: pending.screen, forceLayout: pending.forceLayout)
+            return
+        }
+        if needsDeferredWindowFrameSync {
+            needsDeferredWindowFrameSync = false
+            if isWindowExpandedForWave && targetWaveEnvelope == 0 && waveEnvelope <= 0.001 {
+                setWindowExpandedForWave(false)
+            }
+            if let screen = assignedScreen {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                positionWindowFrame(on: screen)
+                if isRevealed {
+                    slidingContainer.frame.origin = revealedSlidingOrigin()
+                }
+                renderCurrentWaveFrame()
+                CATransaction.commit()
+            }
+            syncLaunchBounceAnimations()
+        }
+    }
+
     func beginDragDestination(at winPoint: NSPoint) {
+        deferredDragEndWorkItem?.cancel()
+        deferredDragEndWorkItem = nil
         isDragDestinationActive = true
+        stopLaunchBouncePassthroughTimer()
+        WindowPreviewController.shared.dismiss(animated: false)
         if ignoresMouseEvents { ignoresMouseEvents = false }
         // Do NOT resize/expand the NSPanel during a Finder CoreDrag session, which can bounce draggingExited.
         let ptInSliding = slidingContainer.convert(winPoint, from: nil)
@@ -2589,27 +3510,64 @@ final class DockBarPanel: NSPanel {
         renderCurrentWaveFrame()
     }
 
+    /// Defers ending the CoreDrag freeze while the mouse button remains held down near the Dock
+    /// (e.g., dragging slowly across a separator or spacer between tiles), and reconciles cleanly
+    /// as soon as the button is released or the drag genuinely leaves the Dock neighborhood.
+    func scheduleDragDestinationEnd() {
+        deferredDragEndWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.deferredDragEndWorkItem = nil
+            guard self.isDragDestinationActive else { return }
+            if DockLaunchBounceMath.shouldKeepDragFreezeAlive(
+                pressedMouseButtons: UInt(NSEvent.pressedMouseButtons),
+                pointerInScreen: NSEvent.mouseLocation,
+                panelFrame: self.frame
+            ) {
+                self.scheduleDragDestinationEnd()
+                return
+            }
+            self.endDragDestinationAndResync()
+        }
+        deferredDragEndWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + DockLaunchBounceMath.dragExitDebounceDuration, execute: work)
+    }
+
     func resetHoverAfterDrag() {
+        deferredDragEndWorkItem?.cancel()
+        deferredDragEndWorkItem = nil
         isPointerHoveringBar = false
         targetWaveEnvelope = 0.0
         waveEnvelope = 0.0
         lastCursorXInContainer = nil
         stopEnvelopeTimer()
         HoverBubbleController.shared.hide()
-        setWindowExpandedForWave(false)
+        // Wait for endDragDestinationAndResync() (after isDragDestinationActive=false) to shrink the panel safely.
+        needsDeferredWindowFrameSync = true
         renderCurrentWaveFrame()
     }
 
     func endDragDestinationAndResync() {
+        deferredDragEndWorkItem?.cancel()
+        deferredDragEndWorkItem = nil
         isDragDestinationActive = false
-        if isRevealed && !isWindowExpandedForWave {
-            ignoresMouseEvents = false
+        reconcileDeferredUpdatesAfterDrag()
+        if isRevealed {
+            syncLaunchBounceAnimations()
+            if !isWindowExpanded {
+                ignoresMouseEvents = false
+            }
         }
         syncMousePassthrough(at: NSEvent.mouseLocation)
     }
 
     func handlePointerInWindow(_ winPoint: NSPoint, preEvaluated: (inside: Bool, cursorAlongAxis: CGFloat)? = nil) {
-        guard isRevealed, !hasActivePopup else { return }
+        guard isRevealed else { return }
+        if isFolderStackOpen && !isContextMenuOpen {
+            evaluateRootFolderHover(at: NSEvent.mouseLocation, isSwitchingOpenStack: true)
+            return
+        }
+        guard !hasBlockingPopup else { return }
         if isDragDestinationActive {
             let ptInSliding = slidingContainer.convert(winPoint, from: nil)
             let eval = evaluatePointerInSliding(ptInSliding)
@@ -2646,10 +3604,13 @@ final class DockBarPanel: NSPanel {
         targetWaveEnvelope = DockSettings.shared.hoverMagnification ? 1.0 : 0.0
         renderCurrentWaveFrame()
         ensureEnvelopeTimerIfNeeded()
+        evaluateRootFolderHover(at: NSEvent.mouseLocation, isSwitchingOpenStack: false)
         MultiScreenController.shared.refreshMouseMonitorState()
     }
 
     func handlePointerExitedBar() {
+        cancelPendingRootFolderHover()
+        WindowPreviewController.shared.handlePointerExitedBar(self)
         removeActiveHoverMonitors()
         isPointerHoveringBar = false
         targetWaveEnvelope = 0.0
@@ -2660,13 +3621,17 @@ final class DockBarPanel: NSPanel {
             stopEnvelopeTimer()
             setWindowExpandedForWave(false)
             if isRevealed {
-                ignoresMouseEvents = false
+                if !isWindowExpanded {
+                    ignoresMouseEvents = false
+                } else {
+                    syncMousePassthrough(at: NSEvent.mouseLocation)
+                }
             }
             renderCurrentWaveFrame()
             MultiScreenController.shared.refreshMouseMonitorState()
         } else {
             // While the expanded panel finishes its 90 ms settle, pass clicks in headroom through immediately
-            if isWindowExpandedForWave && !isContextMenuOpen && !isDragDestinationActive && !FolderStackController.shared.isDraggingFile {
+            if isWindowExpanded && !isContextMenuOpen && !isDragDestinationActive && !FolderStackController.shared.isDraggingFile {
                 ignoresMouseEvents = true
             }
             ensureEnvelopeTimerIfNeeded()
@@ -2747,7 +3712,11 @@ final class DockBarPanel: NSPanel {
                 stopEnvelopeTimer()
                 setWindowExpandedForWave(false)
                 if isRevealed {
-                    ignoresMouseEvents = false
+                    if !isWindowExpanded {
+                        ignoresMouseEvents = false
+                    } else {
+                        syncMousePassthrough(at: NSEvent.mouseLocation)
+                    }
                 }
                 MultiScreenController.shared.refreshMouseMonitorState()
             } else {
@@ -2857,16 +3826,41 @@ final class DockBarPanel: NSPanel {
         }
         CATransaction.commit()
 
-        if !hasActivePopup,
+        if !hasBlockingPopup,
            !FolderStackController.shared.isVisible,
            isPointerHoveringBar,
            let hIdx = layout.hoveredSlotIndex,
            hIdx < renderedElements.count,
            case .tile(let hoveredTile) = renderedElements[hIdx] {
-            let rectInWin = slidingContainer.convert(hoveredTile.liveIconFrameInSuperview, to: nil)
-            let screenRect = convertToScreen(rectInWin)
-            HoverBubbleController.shared.show(text: hoveredTile.item.label, above: screenRect, on: screen, edge: currentEdge)
+            if !isDragDestinationActive {
+                WindowPreviewController.shared.handleHoverOnTile(hoveredTile, in: self)
+            }
+            if isWindowPreviewOpen {
+                HoverBubbleController.shared.hide()
+            } else {
+                let rectInWin = slidingContainer.convert(hoveredTile.liveIconFrameInSuperview, to: nil)
+                var screenRect = convertToScreen(rectInWin)
+                if hoveredTile.isLaunchBouncing || hoveredTile.isLaunchBounceSettling {
+                    let amp = ceil(hoveredTile.currentLaunchBounceAmplitude)
+                    switch currentEdge {
+                    case .bottom:
+                        screenRect.size.height += amp
+                    case .left:
+                        screenRect.size.width += amp
+                    case .right:
+                        screenRect.origin.x -= amp
+                        screenRect.size.width += amp
+                    }
+                }
+                HoverBubbleController.shared.show(text: hoveredTile.item.label, above: screenRect, on: screen, edge: currentEdge)
+            }
         } else {
+            if isPointerHoveringBar {
+                WindowPreviewController.shared.cancelPendingHover(for: self)
+                if isWindowPreviewOpen {
+                    WindowPreviewController.shared.handlePointerMoved(at: NSEvent.mouseLocation, in: self)
+                }
+            }
             HoverBubbleController.shared.hide()
         }
     }
@@ -2875,12 +3869,19 @@ final class DockBarPanel: NSPanel {
 
     func reveal(animated: Bool, on screen: NSScreen) {
         animationToken &+= 1
+        // Consume any deferred structural update preserved across a prior conceal() before sliding in (Codex P2-R3-03).
+        if let pending = deferredContentUpdate, canMutateGeometryNow {
+            deferredContentUpdate = nil
+            needsDeferredWindowFrameSync = false
+            updateContentAndGeometry(items: pending.items, on: screen, forceLayout: pending.forceLayout)
+        }
         isRevealed = true
         isWindowExpandedForWave = false
         ignoresMouseEvents = false
 
         positionWindowFrame(on: screen)
         renderCurrentWaveFrame()
+        syncLaunchBounceAnimations()
 
         let targetOrigin = revealedSlidingOrigin()
         let hiddenOrigin = hiddenSlidingOrigin()
@@ -2910,6 +3911,13 @@ final class DockBarPanel: NSPanel {
     }
 
     func conceal(animated: Bool, onConcealed: (() -> Void)? = nil) {
+        cancelPendingRootFolderHover()
+        DockContextMenuController.shared.cancelPending(for: self)
+        if isWindowPreviewOpen {
+            WindowPreviewController.shared.dismiss(animated: false)
+        } else {
+            WindowPreviewController.shared.cancelPendingHover(for: self)
+        }
         if isFolderStackOpen && !FolderStackController.shared.isDraggingFile {
             FolderStackController.shared.dismiss(animated: false)
         }
@@ -2920,7 +3928,8 @@ final class DockBarPanel: NSPanel {
         animationToken &+= 1
         let token = animationToken
         isRevealed = false
-        isWindowExpandedForWave = false
+        deferredDragEndWorkItem?.cancel()
+        deferredDragEndWorkItem = nil
         isDragDestinationActive = false
         isPointerHoveringBar = false
         ignoresMouseEvents = true
@@ -2930,7 +3939,22 @@ final class DockBarPanel: NSPanel {
         waveEnvelope = 0.0
         targetWaveEnvelope = 0.0
         lastCursorXInContainer = nil
-        renderCurrentWaveFrame()
+        let wasExpanded = isWindowExpanded
+        // Preserve `deferredContentUpdate` across conceal() so any structural update deferred during a
+        // drag (including multi-monitor FolderStack drags) is replayed cleanly on next reveal() or drag end;
+        // only tearDown() discards it permanently (Codex P2-R3-03).
+        stopLaunchBouncePassthroughTimer()
+        stopVisualLaunchBounces(animated: false, cancelClickTapToo: true)
+        if isWindowExpandedForWave {
+            // Re-anchor window + slidingContainer atomically before starting the conceal slide
+            // so the Dock bar never jumps 37-54 pt sideways on frame 1 of hiding!
+            setWindowExpandedForWave(false)
+        } else if !wasExpanded {
+            renderCurrentWaveFrame()
+        }
+        if wasExpanded && isVisible {
+            slidingContainer.frame.origin = revealedSlidingOrigin()
+        }
         HoverBubbleController.shared.hide()
 
         let hiddenOrigin = hiddenSlidingOrigin()
@@ -2977,6 +4001,23 @@ final class DockBarPanel: NSPanel {
         )
     }
 
+    func presentedInteractiveIconScreenRects() -> [NSRect] {
+        guard isRevealed, isVisible, (hasActiveLaunchBounce || isWindowExpandedForWave) else { return [] }
+        return liveInteractiveIconFramesInSliding().map { rectInSliding in
+            let rectInWin = slidingContainer.convert(rectInSliding, to: nil)
+            return convertToScreen(rectInWin)
+        }
+    }
+
+    func isPointerInsideKeepAlive(at screenPoint: NSPoint, on screen: NSScreen) -> Bool {
+        DockLaunchBounceMath.isPointerInsideAutoHideKeepAlive(
+            pointerInScreen: screenPoint,
+            staticKeepAliveZone: keepAliveZone(on: screen),
+            presentedInteractiveIconRectsInScreen: presentedInteractiveIconScreenRects(),
+            hasActivePopup: hasActivePopup
+        )
+    }
+
     func dodgeZone(on screen: NSScreen) -> NSRect {
         DockLayoutMath.dockDodgeZone(
             screenFrame: screen.frame,
@@ -2997,6 +4038,8 @@ final class DockBarPanel: NSPanel {
     }
 
     private func rebuildSubviews(items: [DockItem], iconSize: CGFloat) {
+        cancelPendingRootFolderHover()
+        DockContextMenuController.shared.cancelPending(for: self)
         itemsContainer.subviews.forEach { $0.removeFromSuperview() }
         renderedElements.removeAll(keepingCapacity: true)
         cachedWaveSlotInputs.removeAll(keepingCapacity: true)

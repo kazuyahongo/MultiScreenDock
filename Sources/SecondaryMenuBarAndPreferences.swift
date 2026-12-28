@@ -163,16 +163,43 @@ enum LiveAppMenuIntrospector {
     private static var cachedMenus: [(title: String, element: AXUIElement)] = []
     private static var cachedTimestamp: CFAbsoluteTime = 0
 
+    private static var isShowingAccessibilityAlert = false
+
     static var isAccessibilityTrusted: Bool {
         guard !DockSettings.effectiveIsSandboxed && !DockSettings.effectiveIsAppStoreBuild else { return false }
         return AXIsProcessTrusted()
     }
 
-    static func promptForAccessibilityTrust() {
+    static func openAccessibilitySystemSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    static func promptForAccessibilityTrust(featureName: String? = nil) {
         guard !DockSettings.effectiveIsSandboxed && !DockSettings.effectiveIsAppStoreBuild else { return }
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let options = [key: true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
+        let trustedNow = AXIsProcessTrustedWithOptions(options)
+        guard !trustedNow, let feature = featureName else { return }
+
+        DispatchQueue.main.async {
+            guard !isShowingAccessibilityAlert, !isAccessibilityTrusted else { return }
+            isShowingAccessibilityAlert = true
+            defer { isShowingAccessibilityAlert = false }
+
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = L10n.accessibilityRequiredTitle
+            alert.informativeText = L10n.accessibilityRequiredMessage(feature)
+            alert.addButton(withTitle: L10n.openAccessibilitySettings)
+            alert.addButton(withTitle: L10n.laterButton)
+            let response = alert.runModal()
+            if response == .alertFirstButtonReturn {
+                openAccessibilitySystemSettings()
+            }
+        }
     }
 
     static func asAXElement(_ ref: CFTypeRef?) -> AXUIElement? {
@@ -1033,7 +1060,7 @@ final class SecondaryMenuBarPanel: NSPanel, NSMenuDelegate {
     @objc private func openActiveAppMenu(_ sender: NSButton) {
         let menu = NSMenu(title: L10n.menuBarSwitchApp)
         let running = NSWorkspace.shared.runningApplications.filter {
-            $0.activationPolicy == .regular && !$0.isTerminated
+            $0.activationPolicy == .regular && DockModelReader.isLiveRunningApplication($0)
         }
         for app in running {
             let title = app.localizedName ?? app.bundleIdentifier ?? "App"
@@ -1074,7 +1101,7 @@ final class SecondaryMenuBarPanel: NSPanel, NSMenuDelegate {
     }
 
     @objc private func enableLiveAXMenusPrompt() {
-        LiveAppMenuIntrospector.promptForAccessibilityTrust()
+        LiveAppMenuIntrospector.promptForAccessibilityTrust(featureName: L10n.showSecondaryMenuBar)
     }
 
     @objc private func handleTopLevelAXMenuClick(_ sender: NSButton) {
@@ -1202,7 +1229,7 @@ private final class DynamicCardView: FlippedView {
 final class PreferencesWindowController: NSObject, NSWindowDelegate {
     static let shared = PreferencesWindowController()
 
-    private static let fixedWidth: CGFloat = 600
+    static let fixedWidth: CGFloat = 600
 
     private var window: NSWindow?
     private var scrollView: NSScrollView!
@@ -1227,10 +1254,13 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
     private var iconSizeValueLabel: NSTextField!
     private var appearancePopup: NSPopUpButton!
     private var stackStylePopup: NSPopUpButton!
+    private var hoverOpensStacksCheckbox: NSButton!
     private var hoverMagCheckbox: NSButton!
+    private var animateOpeningCheckbox: NSButton!
     private var unpinnedCheckbox: NSButton!
     private var fullScreenCheckbox: NSButton!
     private var notificationBadgesCheckbox: NSButton?
+    private var windowPreviewsCheckbox: NSButton?
 
     private var displaysCardView: DynamicCardView!
     private var displaysHeaderLabel: NSTextField!
@@ -1272,6 +1302,12 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
     func refreshIfVisible() {
         guard isWindowVisible, !isAdjustingIconSlider else { return }
         reloadControlStates()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        if !isAdjustingIconSlider {
+            reloadControlStates()
+        }
     }
 
     private func makeCardContainer(frame: NSRect, title: String) -> (card: DynamicCardView, header: NSTextField) {
@@ -1369,7 +1405,7 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
         cursorY += visH + 12
 
         // 2. Position, Size & Appearance Card
-        let layoutH: CGFloat = showReserveOption ? 255 : 232
+        let layoutH: CGFloat = showReserveOption ? 324 : 278
         let (layoutCard, layoutHeader) = makeCardContainer(
             frame: NSRect(x: 18, y: cursorY, width: cardW, height: layoutH),
             title: L10n.prefSectionLayoutAndTheme
@@ -1407,23 +1443,36 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
         stackStylePopup.action = #selector(onStackStyleChanged(_:))
         stackRowLabel = addLabeledPopupRow(to: layoutCard, y: 128, labelText: L10n.stackStyleMenu, popup: stackStylePopup)
 
+        hoverOpensStacksCheckbox = NSButton(checkboxWithTitle: L10n.stackHoverOpensRoot, target: self, action: #selector(onHoverOpensStacksToggled(_:)))
+        hoverOpensStacksCheckbox.frame = NSRect(x: 16, y: 158, width: cardW - 32, height: 20)
+        layoutCard.addSubview(hoverOpensStacksCheckbox)
+
         hoverMagCheckbox = NSButton(checkboxWithTitle: L10n.hoverMagnification, target: self, action: #selector(onHoverMagToggled(_:)))
-        hoverMagCheckbox.frame = NSRect(x: 16, y: 158, width: cardW - 32, height: 20)
+        hoverMagCheckbox.frame = NSRect(x: 16, y: 181, width: cardW - 32, height: 20)
         layoutCard.addSubview(hoverMagCheckbox)
 
+        animateOpeningCheckbox = NSButton(checkboxWithTitle: L10n.animateOpeningApplications, target: self, action: #selector(onAnimateOpeningToggled(_:)))
+        animateOpeningCheckbox.frame = NSRect(x: 16, y: 204, width: cardW - 32, height: 20)
+        layoutCard.addSubview(animateOpeningCheckbox)
+
         unpinnedCheckbox = NSButton(checkboxWithTitle: L10n.showUnpinnedApps, target: self, action: #selector(onUnpinnedToggled(_:)))
-        unpinnedCheckbox.frame = NSRect(x: 16, y: 181, width: cardW - 32, height: 20)
+        unpinnedCheckbox.frame = NSRect(x: 16, y: 227, width: cardW - 32, height: 20)
         layoutCard.addSubview(unpinnedCheckbox)
 
         fullScreenCheckbox = NSButton(checkboxWithTitle: L10n.keepOverFullScreen, target: self, action: #selector(onFullScreenToggled(_:)))
-        fullScreenCheckbox.frame = NSRect(x: 16, y: 204, width: cardW - 32, height: 20)
+        fullScreenCheckbox.frame = NSRect(x: 16, y: 250, width: cardW - 32, height: 20)
         layoutCard.addSubview(fullScreenCheckbox)
 
         if showReserveOption {
             let badgesCb = NSButton(checkboxWithTitle: L10n.showNotificationBadges, target: self, action: #selector(onNotificationBadgesToggled(_:)))
-            badgesCb.frame = NSRect(x: 16, y: 227, width: cardW - 32, height: 20)
+            badgesCb.frame = NSRect(x: 16, y: 273, width: cardW - 32, height: 20)
             layoutCard.addSubview(badgesCb)
             notificationBadgesCheckbox = badgesCb
+
+            let previewsCb = NSButton(checkboxWithTitle: L10n.showWindowPreviewsOnHover, target: self, action: #selector(onWindowPreviewsToggled(_:)))
+            previewsCb.frame = NSRect(x: 16, y: 296, width: cardW - 32, height: 20)
+            layoutCard.addSubview(previewsCb)
+            windowPreviewsCheckbox = previewsCb
         }
 
         rootContent.addSubview(layoutCard)
@@ -1635,8 +1684,14 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
             }
         }
 
+        hoverOpensStacksCheckbox.title = L10n.stackHoverOpensRoot
+        hoverOpensStacksCheckbox.state = s.hoverOpensFolderStacks ? .on : .off
+
         hoverMagCheckbox.title = L10n.hoverMagnification
         hoverMagCheckbox.state = s.hoverMagnification ? .on : .off
+
+        animateOpeningCheckbox.title = L10n.animateOpeningApplications
+        animateOpeningCheckbox.state = s.animateOpeningApplications ? .on : .off
 
         unpinnedCheckbox.title = L10n.showUnpinnedApps
         unpinnedCheckbox.state = s.showRunningUnpinned ? .on : .off
@@ -1647,6 +1702,11 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
         if let badgesCb = notificationBadgesCheckbox {
             badgesCb.title = L10n.showNotificationBadges
             badgesCb.state = (s.showNotificationBadges && LiveAppMenuIntrospector.isAccessibilityTrusted) ? .on : .off
+        }
+
+        if let previewsCb = windowPreviewsCheckbox {
+            previewsCb.title = L10n.showWindowPreviewsOnHover
+            previewsCb.state = s.showWindowPreviewsOnHover ? .on : .off
         }
 
         // Displays list (deterministic top-down frame layout with per-display Dock position selector)
@@ -1782,7 +1842,7 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
         let enabled = (sender.state == .on)
         DockSettings.shared.reserveDockSpaceForWindows = enabled
         if enabled && !LiveAppMenuIntrospector.isAccessibilityTrusted {
-            LiveAppMenuIntrospector.promptForAccessibilityTrust()
+            LiveAppMenuIntrospector.promptForAccessibilityTrust(featureName: L10n.reserveDockSpaceForWindows)
         }
     }
 
@@ -1825,8 +1885,16 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    @objc private func onHoverOpensStacksToggled(_ sender: NSButton) {
+        DockSettings.shared.hoverOpensFolderStacks = (sender.state == .on)
+    }
+
     @objc private func onHoverMagToggled(_ sender: NSButton) {
         DockSettings.shared.hoverMagnification = (sender.state == .on)
+    }
+
+    @objc private func onAnimateOpeningToggled(_ sender: NSButton) {
+        DockSettings.shared.animateOpeningApplications = (sender.state == .on)
     }
 
     @objc private func onUnpinnedToggled(_ sender: NSButton) {
@@ -1842,12 +1910,25 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
         DockSettings.shared.showNotificationBadges = enabled
         if enabled {
             if !LiveAppMenuIntrospector.isAccessibilityTrusted {
-                LiveAppMenuIntrospector.promptForAccessibilityTrust()
+                LiveAppMenuIntrospector.promptForAccessibilityTrust(featureName: L10n.showNotificationBadges)
             } else {
                 DockBadgeReader.shared.refreshIfNeeded(force: true)
             }
         } else {
             DockBadgeReader.shared.clear()
+        }
+        reloadControlStates()
+    }
+
+    @MainActor
+    @objc private func onWindowPreviewsToggled(_ sender: NSButton) {
+        let enabled = (sender.state == .on)
+        DockSettings.shared.showWindowPreviewsOnHover = enabled
+        if enabled {
+            WindowPreviewController.shared.requestPermissionsIfNeeded()
+        } else {
+            WindowPreviewController.shared.dismiss(animated: false)
+            WindowPreviewController.shared.clearCache()
         }
         reloadControlStates()
     }

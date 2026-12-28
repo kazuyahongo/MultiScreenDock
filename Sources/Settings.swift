@@ -144,6 +144,7 @@ final class DockSettings {
         static let avoidNativeDockOverlap = "avoidNativeDockOverlap"
         static let showOverFullScreen = "showOverFullScreen"
         static let hoverMagnification = "hoverMagnification"
+        static let animateOpeningApplications = "animateOpeningApplications"
         static let showRunningUnpinned = "showRunningUnpinned"
         static let bottomMargin = "bottomMargin"
         static let disabledScreens = "disabledScreens"
@@ -151,6 +152,7 @@ final class DockSettings {
         static let autoCheckUpdates = "autoCheckUpdates"
         static let lastUpdateCheckTimestamp = "lastUpdateCheckTimestamp"
         static let folderStackStyle = "folderStackStyle"
+        static let hoverOpensFolderStacks = "hoverOpensFolderStacks"
         static let appearanceMode = "appearanceMode"
         static let dockPosition = "dockPosition"
         static let perScreenDockPositions = "perScreenDockPositions"
@@ -158,6 +160,7 @@ final class DockSettings {
         static let reserveDockSpaceForWindows = "reserveDockSpaceForWindows"
         static let showMenuBarIcon = "showMenuBarIcon"
         static let showNotificationBadges = "showNotificationBadges"
+        static let showWindowPreviewsOnHover = "showWindowPreviewsOnHover"
         static let dockPlistBookmarkData = "dockPlistBookmarkData"
         static let didMigrateFullScreenDefaultV143 = "didMigrateFullScreenDefaultV143"
     }
@@ -179,6 +182,8 @@ final class DockSettings {
             Keys.avoidNativeDockOverlap: true,
             Keys.showOverFullScreen: false,
             Keys.hoverMagnification: true,
+            // Fork tweak: no opening bounce by default, by user preference (upstream defaults to true).
+            Keys.animateOpeningApplications: false,
             Keys.showRunningUnpinned: true,
             Keys.bottomMargin: 6.0,
             Keys.disabledScreens: [String](),
@@ -186,11 +191,13 @@ final class DockSettings {
             Keys.autoCheckUpdates: true,
             Keys.lastUpdateCheckTimestamp: 0.0,
             Keys.folderStackStyle: FolderStackStylePreference.dockDefault.rawValue,
+            Keys.hoverOpensFolderStacks: false,
             Keys.appearanceMode: DockAppearanceMode.system.rawValue,
             Keys.dockPosition: DockPositionPreference.system.rawValue,
             Keys.showSecondaryMenuBar: false,
             Keys.reserveDockSpaceForWindows: false,
-            Keys.showNotificationBadges: true
+            Keys.showNotificationBadges: true,
+            Keys.showWindowPreviewsOnHover: false
         ])
         if !defaults.bool(forKey: Keys.didMigrateFullScreenDefaultV143) {
             defaults.set(true, forKey: Keys.didMigrateFullScreenDefaultV143)
@@ -296,6 +303,14 @@ final class DockSettings {
         }
     }
 
+    var animateOpeningApplications: Bool {
+        get { defaults.bool(forKey: Keys.animateOpeningApplications) }
+        set {
+            defaults.set(newValue, forKey: Keys.animateOpeningApplications)
+            onChange?()
+        }
+    }
+
     var showRunningUnpinned: Bool {
         get { defaults.bool(forKey: Keys.showRunningUnpinned) }
         set {
@@ -362,6 +377,14 @@ final class DockSettings {
         }
         set {
             defaults.set(newValue.rawValue, forKey: Keys.folderStackStyle)
+            onChange?()
+        }
+    }
+
+    var hoverOpensFolderStacks: Bool {
+        get { defaults.bool(forKey: Keys.hoverOpensFolderStacks) }
+        set {
+            defaults.set(newValue, forKey: Keys.hoverOpensFolderStacks)
             onChange?()
         }
     }
@@ -476,6 +499,18 @@ final class DockSettings {
         }
         set {
             defaults.set(newValue, forKey: Keys.showNotificationBadges)
+            onChange?()
+        }
+    }
+
+    /// Opt-in live window preview popover on hover (Direct / Homebrew builds only; disabled in Mac App Store / Sandbox).
+    var showWindowPreviewsOnHover: Bool {
+        get {
+            guard !Self.effectiveIsSandboxed && !Self.effectiveIsAppStoreBuild else { return false }
+            return defaults.bool(forKey: Keys.showWindowPreviewsOnHover)
+        }
+        set {
+            defaults.set(newValue, forKey: Keys.showWindowPreviewsOnHover)
             onChange?()
         }
     }

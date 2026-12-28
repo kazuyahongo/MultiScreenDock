@@ -2422,8 +2422,2317 @@ func testV1100CascadingListHoverPlacementAndSafeTriangle() {
     childPanel.close()
 }
 
+func testV1110DynamicListSizingInternalDropValidationAndSettings() {
+    func makeEntry(_ name: String, isSubfolder: Bool = false, base: String = "/tmp/root") -> FolderStackEntry {
+        let url = URL(fileURLWithPath: "\(base)/\(name)")
+        return FolderStackEntry(
+            url: url,
+            displayName: name,
+            isSubfolder: isSubfolder,
+            resolvedFolderURL: nil,
+            dateAdded: .distantPast,
+            dateModified: .distantPast,
+            dateCreated: .distantPast,
+            kindDescription: isSubfolder ? "Folder" : "PDF",
+            fileSize: isSubfolder ? nil : 1024
+        )
+    }
+
+    let screen1440p = NSRect(x: 0, y: 0, width: 2560, height: 1415)
+    let screen1080p = NSRect(x: 0, y: 0, width: 1920, height: 1055)
+    let charMeasurer: (String, NSFont) -> CGFloat = { text, _ in CGFloat(text.count) * 7.2 }
+
+    // 1. Short child folder shrinks neatly instead of wasting 300-336 pt
+    let shortEntries = [makeEntry("Dev", isSubfolder: true), makeEntry("Tech", isSubfolder: true), makeEntry("Tools", isSubfolder: true)]
+    let shortMetrics = FolderStackEngine.computeDynamicListCardSize(
+        entries: shortEntries,
+        titleText: "Equipment (3)",
+        isRoot: false,
+        isUnreadable: false,
+        headerHeight: FolderStackEngine.listChildHeaderHeight,
+        footerHeight: 0,
+        screenBounds: screen1440p,
+        measureTextWidth: charMeasurer
+    )
+    expect(shortMetrics.cardWidth <= 230, "Short child folder must shrink neatly near minChildWidth (got \(shortMetrics.cardWidth))")
+    expect(shortMetrics.needsScroll == false, "3-item folder must not require scrolling")
+    expect(abs(shortMetrics.cardHeight - (FolderStackEngine.listChildHeaderHeight + FolderStackEngine.listPadY * 2 + 3 * FolderStackEngine.listRowHeight)) < 0.5,
+           "Dynamic height must match exact compact 24 pt rows")
+
+    // 2. Wide folder with long filenames expands dynamically up to cap so names are NOT truncated
+    let longName = "Bluetooth amplifier board - TDA7492P Wireless Bluetooth 4.0 Audio Receiver Digital Amplifier Board"
+    var wide59: [FolderStackEntry] = [makeEntry(longName, isSubfolder: true)]
+    for i in 1..<59 {
+        wide59.append(makeEntry("Device Manual #\(i) - Specification Sheet.pdf", isSubfolder: false))
+    }
+    let wideMetrics1440p = FolderStackEngine.computeDynamicListCardSize(
+        entries: wide59,
+        titleText: "Consumer electronics (59)",
+        isRoot: false,
+        isUnreadable: false,
+        headerHeight: FolderStackEngine.listChildHeaderHeight,
+        footerHeight: 0,
+        screenBounds: screen1440p,
+        measureTextWidth: charMeasurer
+    )
+    expect(wideMetrics1440p.cardWidth >= 600 && wideMetrics1440p.cardWidth <= FolderStackEngine.listMaxWidthCap,
+           "Wide folder must expand up to maxWidthCap to avoid truncating long names (got \(wideMetrics1440p.cardWidth))")
+    expect(wideMetrics1440p.cardHeight <= screen1440p.height - 16.0 + 0.5,
+           "Tall 59-item folder must never exceed visibleFrame vertical budget")
+
+    // On a 1500 pt tall screen, 59 compact 24 pt rows (1428 pt + 30 pt header = 1458 pt) fit with ZERO scroll!
+    let tallScreen = NSRect(x: 0, y: 0, width: 2560, height: 1500)
+    let noScroll59 = FolderStackEngine.computeDynamicListCardSize(
+        entries: wide59,
+        titleText: "Consumer electronics (59)",
+        isRoot: false,
+        isUnreadable: false,
+        headerHeight: FolderStackEngine.listChildHeaderHeight,
+        footerHeight: 0,
+        screenBounds: tallScreen,
+        measureTextWidth: charMeasurer
+    )
+    expect(noScroll59.needsScroll == false, "59 compact 24 pt items must fit on a 1500 pt display with zero scrolling")
+
+    // On a 1080p screen, 59 items enable scroll cleanly and stay bounded inside screen height
+    let scroll1080 = FolderStackEngine.computeDynamicListCardSize(
+        entries: wide59,
+        titleText: "Consumer electronics (59)",
+        isRoot: false,
+        isUnreadable: false,
+        headerHeight: FolderStackEngine.listChildHeaderHeight,
+        footerHeight: 0,
+        screenBounds: screen1080p,
+        measureTextWidth: charMeasurer
+    )
+    expect(scroll1080.needsScroll == true, "59 items on 1055 pt height must enable scrolling")
+    expect(scroll1080.cardHeight <= screen1080p.height - 16.0 + 0.5, "Scrolling card must stay strictly within 1080p height")
+    expect(scroll1080.cardWidth <= floor(screen1080p.width * 0.48) + 0.5, "Card width must stay <= 48% of monitor width")
+
+    // 3. Bottom-Dock root List respects available space ABOVE the Dock anchor
+    let bottomAnchor = NSRect(x: 400, y: 6, width: 48, height: 54) // maxY = 60
+    let bottomRoot = FolderStackEngine.computeDynamicListCardSize(
+        entries: wide59,
+        titleText: "Downloads (59)",
+        isRoot: true,
+        isUnreadable: false,
+        headerHeight: FolderStackEngine.listRootHeaderHeight,
+        footerHeight: 0,
+        screenBounds: screen1080p,
+        dockEdge: .bottom,
+        anchorScreenRect: bottomAnchor,
+        measureTextWidth: charMeasurer
+    )
+    expect(bottomRoot.cardHeight <= screen1080p.maxY - (bottomAnchor.maxY + 8.0) - 8.0 + 0.5,
+           "Root List above bottom Dock must never clip past top menu bar")
+
+    // 4. Empty, unreadable, and ultra-tiny physical screen containment (physical bounds beat visual minimums!)
+    let emptyMetrics = FolderStackEngine.computeDynamicListCardSize(
+        entries: [],
+        titleText: "Empty (0)",
+        isRoot: false,
+        isUnreadable: false,
+        headerHeight: FolderStackEngine.listChildHeaderHeight,
+        footerHeight: 0,
+        screenBounds: screen1080p,
+        measureTextWidth: charMeasurer
+    )
+    expect(emptyMetrics.cardWidth >= 220 && emptyMetrics.needsScroll == false, "Empty folder must stay compact without scroll")
+
+    let unreadableMetrics = FolderStackEngine.computeDynamicListCardSize(
+        entries: [],
+        titleText: "Private",
+        isRoot: false,
+        isUnreadable: true,
+        headerHeight: FolderStackEngine.listChildHeaderHeight,
+        footerHeight: 0,
+        screenBounds: screen1080p,
+        measureTextWidth: charMeasurer
+    )
+    expect(unreadableMetrics.cardWidth >= 240 && unreadableMetrics.contentHeight == 96, "Unreadable folder must reserve lock+button height")
+
+    let tinyScreen = NSRect(x: 0, y: 0, width: 240, height: 180)
+    let tinyRoot = FolderStackEngine.computeDynamicListCardSize(
+        entries: wide59,
+        titleText: "Downloads (59)",
+        isRoot: true,
+        isUnreadable: false,
+        headerHeight: FolderStackEngine.listRootHeaderHeight,
+        footerHeight: 0,
+        screenBounds: tinyScreen,
+        dockEdge: .left,
+        measureTextWidth: charMeasurer
+    )
+    expect(tinyRoot.cardWidth <= tinyScreen.width - 12.0 + 0.5 && tinyRoot.cardHeight <= tinyScreen.height - 16.0 + 0.5,
+           "Physical screen bounds must strictly override visual minimums on tiny screens (got \(tinyRoot.cardWidth)x\(tinyRoot.cardHeight))")
+
+    // 4b. Codex 800 pt narrow-screen dynamic-width cascade: width compression preserves ancestors + recomputes direction!
+    let narrow800 = NSRect(x: 0, y: 0, width: 800, height: 700)
+    let root800 = NSRect(x: 70, y: 100, width: 248, height: 500)
+    let d1_800 = FolderStackEngine.cascadeChildPlacement(
+        parentCardFrame: root800,
+        anchorRowFrame: NSRect(x: 76, y: 500, width: 236, height: 24),
+        childCardSize: NSSize(width: 206, height: 500),
+        childHeaderHeight: 30,
+        preferredDirection: .right,
+        screenFrame: narrow800,
+        ancestorCardFrames: [root800],
+        minDynamicWidth: FolderStackEngine.listMinChildWidth
+    )
+    let d2_800 = FolderStackEngine.cascadeChildPlacement(
+        parentCardFrame: d1_800.cardFrame,
+        anchorRowFrame: NSRect(x: d1_800.cardFrame.minX + 6, y: 500, width: 194, height: 24),
+        childCardSize: NSSize(width: 384, height: 500),
+        childHeaderHeight: 30,
+        preferredDirection: d1_800.direction,
+        screenFrame: narrow800,
+        ancestorCardFrames: [root800, d1_800.cardFrame],
+        minDynamicWidth: FolderStackEngine.listMinChildWidth
+    )
+    expect(narrow800.contains(d2_800.windowFrame), "Compressed D2 on 800 pt screen must stay strictly inside screen")
+    expect(d2_800.direction == (d2_800.cardFrame.midX >= d1_800.cardFrame.midX ? .right : .left),
+           "Final cascade direction must match true post-placement side relative to parent")
+    let d3_800 = FolderStackEngine.cascadeChildPlacement(
+        parentCardFrame: d2_800.cardFrame,
+        anchorRowFrame: NSRect(x: d2_800.cardFrame.minX + 6, y: 500, width: 194, height: 24),
+        childCardSize: NSSize(width: 384, height: 500),
+        childHeaderHeight: 30,
+        preferredDirection: d2_800.direction,
+        screenFrame: narrow800,
+        ancestorCardFrames: [root800, d1_800.cardFrame, d2_800.cardFrame],
+        minDynamicWidth: FolderStackEngine.listMinChildWidth
+    )
+    let d4_800 = FolderStackEngine.cascadeChildPlacement(
+        parentCardFrame: d3_800.cardFrame,
+        anchorRowFrame: NSRect(x: d3_800.cardFrame.minX + 6, y: 500, width: 194, height: 24),
+        childCardSize: NSSize(width: 384, height: 500),
+        childHeaderHeight: 30,
+        preferredDirection: d3_800.direction,
+        screenFrame: narrow800,
+        ancestorCardFrames: [root800, d1_800.cardFrame, d2_800.cardFrame, d3_800.cardFrame],
+        minDynamicWidth: FolderStackEngine.listMinChildWidth
+    )
+    let narrowChain4 = [root800, d1_800.cardFrame, d2_800.cardFrame, d3_800.cardFrame, d4_800.cardFrame]
+    for i in 0..<4 {
+        var segs: [(CGFloat, CGFloat)] = [(narrowChain4[i].minX, narrowChain4[i].maxX)]
+        for j in (i + 1)..<narrowChain4.count {
+            let h = narrowChain4[j]
+            var next: [(CGFloat, CGFloat)] = []
+            for (a, b) in segs {
+                if h.maxX <= a || h.minX >= b {
+                    next.append((a, b))
+                } else {
+                    if h.minX > a { next.append((a, h.minX)) }
+                    if h.maxX < b { next.append((h.maxX, b)) }
+                }
+            }
+            segs = next
+        }
+        let maxExp = segs.map { $0.1 - $0.0 }.max() ?? 0
+        expect(maxExp >= FolderStackEngine.minVisibleAncestorStrip - 0.5,
+               "Narrow 800 pt dynamic-width cascade ancestor \(i) must keep >= 48 pt exposed (got \(maxExp) pt)")
+    }
+
+    // 5. Internal cascade drop & spring-load validation (`actionableDropURLs`, `canSpringLoad`, `negotiatedDropOperation`)
+    let fm = FileManager.default
+    let tmpBase = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("msd_v111_drop_test_\(UUID().uuidString)", isDirectory: true)
+    let dirA = tmpBase.appendingPathComponent("FolderA", isDirectory: true)
+    let dirAChild = dirA.appendingPathComponent("Child", isDirectory: true)
+    let dirAGrandchild = dirAChild.appendingPathComponent("Grandchild", isDirectory: true)
+    let dirB = tmpBase.appendingPathComponent("FolderB", isDirectory: true)
+    let fileInA = dirA.appendingPathComponent("manual.pdf")
+    let symlinkToGrandchild = dirB.appendingPathComponent("LinkToGrandchild")
+    let symlinkInBToFileInA = dirB.appendingPathComponent("LinkToManual.pdf")
+
+    defer { try? fm.removeItem(at: tmpBase) }
+    do {
+        try fm.createDirectory(at: dirAGrandchild, withIntermediateDirectories: true)
+        try fm.createDirectory(at: dirB, withIntermediateDirectories: true)
+        try Data("pdf".utf8).write(to: fileInA)
+        try fm.createSymbolicLink(at: symlinkToGrandchild, withDestinationURL: dirAGrandchild)
+        try fm.createSymbolicLink(at: symlinkInBToFileInA, withDestinationURL: fileInA)
+
+        expect(FolderStackEngine.actionableDropURLs(from: [fileInA], intoDestinationFolder: dirB) == [fileInA],
+               "File dropped into a different sibling folder must be actionable")
+        expect(FolderStackEngine.actionableDropURLs(from: [fileInA], intoDestinationFolder: dirAChild) == [fileInA],
+               "File dropped into a nested subfolder must be actionable")
+        expect(FolderStackEngine.actionableDropURLs(from: [fileInA], intoDestinationFolder: dirA).isEmpty,
+               "File dropped onto its own direct parent folder must be rejected as no-op")
+        expect(FolderStackEngine.actionableDropURLs(from: [dirA], intoDestinationFolder: dirA).isEmpty,
+               "Dropping a folder onto itself must be rejected")
+        expect(FolderStackEngine.actionableDropURLs(from: [dirA], intoDestinationFolder: dirAChild).isEmpty,
+               "Dropping a folder into its direct child must be rejected")
+        expect(FolderStackEngine.actionableDropURLs(from: [dirA], intoDestinationFolder: dirAGrandchild).isEmpty,
+               "Dropping a folder into a deep grandchild must be rejected")
+        expect(FolderStackEngine.actionableDropURLs(from: [dirA], intoDestinationFolder: symlinkToGrandchild).isEmpty,
+               "Dropping a folder into a symlink pointing to its own descendant must be rejected")
+        expect(FolderStackEngine.actionableDropURLs(from: [dirAChild], intoDestinationFolder: dirB) == [dirAChild],
+               "Moving a subfolder into an unrelated sibling folder must be allowed")
+        // Symlink source identity preserved: moving `/B/LinkToManual.pdf -> /A/manual.pdf` into `/A` is valid!
+        expect(FolderStackEngine.actionableDropURLs(from: [symlinkInBToFileInA], intoDestinationFolder: dirA) == [symlinkInBToFileInA],
+               "Moving/copying a symlink from FolderB into its target's parent FolderA must preserve link identity and succeed")
+        // Moving symlink-to-directory `/B/LinkToGrandchild -> /A/Child/Grandchild` into `/A/Child/Grandchild` moves the link itself!
+        expect(FolderStackEngine.actionableDropURLs(from: [symlinkToGrandchild], intoDestinationFolder: dirAGrandchild) == [symlinkToGrandchild],
+               "Moving a symlink file (not a real directory) must not be falsely blocked as a recursive directory drop")
+
+        // Spring-load decoupled from direct drop: dragging `FolderA/manual.pdf` back over `FolderA` MUST allow spring-loading!
+        expect(FolderStackEngine.canSpringLoad(sourceURLs: [fileInA], intoSubfolder: dirA) == true,
+               "Dragging a file back over its own parent folder must allow spring-loading into nested subfolders")
+        expect(FolderStackEngine.canSpringLoad(sourceURLs: [dirA], intoSubfolder: dirA) == false,
+               "Dragging a real directory over itself must NOT spring-load")
+        expect(FolderStackEngine.canSpringLoad(sourceURLs: [dirA], intoSubfolder: dirAChild) == false,
+               "Dragging a real directory over its own child must NOT spring-load")
+        expect(FolderStackEngine.canSpringLoad(sourceURLs: [dirA], intoSubfolder: symlinkToGrandchild) == false,
+               "Dragging a real directory over a symlink to its descendant must NOT spring-load")
+    } catch {
+        expect(false, "Failed to set up v1.11.0 internal drop test fixture: \(error)")
+    }
+
+    // 5b. Single-source drag operation negotiation (`negotiatedDropOperation`) obeys AppKit intersection contract
+    expect(FolderStackEngine.negotiatedDropOperation(sourceMask: [], optionHeld: false, isCrossVolume: false) == [],
+           "Empty source mask must negotiate []")
+    expect(FolderStackEngine.negotiatedDropOperation(sourceMask: [.link], optionHeld: false, isCrossVolume: false) == [],
+           "Link-only source mask must negotiate [] (never fabricate .copy)")
+    expect(FolderStackEngine.negotiatedDropOperation(sourceMask: [.move], optionHeld: true, isCrossVolume: false) == [],
+           "Option-copy when source forbids .copy must negotiate []")
+    expect(FolderStackEngine.negotiatedDropOperation(sourceMask: [.move], optionHeld: false, isCrossVolume: true) == [],
+           "Cross-volume copy when source forbids .copy must negotiate []")
+    expect(FolderStackEngine.negotiatedDropOperation(sourceMask: [.move, .copy], optionHeld: false, isCrossVolume: true) == .copy,
+           "Cross-volume drop when .copy is permitted must announce AND execute .copy")
+    expect(FolderStackEngine.negotiatedDropOperation(sourceMask: [.move, .copy], optionHeld: false, isCrossVolume: false) == .move,
+           "Same-volume drop without Option must announce AND execute .move")
+    expect(FolderStackEngine.negotiatedDropOperation(sourceMask: [.move, .copy], optionHeld: true, isCrossVolume: false) == .copy,
+           "Same-volume drop with Option held must announce AND execute .copy")
+
+    // 5c. Mixed-volume batch drop negotiation (`negotiateBatchDropOperation`): [V1, V2] into V1 MUST negotiate ONE uniform .copy for ALL items!
+    let vol1 = NSNumber(value: 101)
+    let vol2 = NSNumber(value: 202)
+    let destV1 = FolderStackEngine.ResolvedDropDestination(
+        url: URL(fileURLWithPath: "/Volumes/V1/Target"),
+        standardizedURL: URL(fileURLWithPath: "/Volumes/V1/Target"),
+        realURL: URL(fileURLWithPath: "/Volumes/V1/Target"),
+        volumeID: vol1
+    )
+    let srcV1 = FolderStackEngine.ResolvedDragSource(
+        url: URL(fileURLWithPath: "/Volumes/V1/Origin/a.pdf"),
+        standardizedURL: URL(fileURLWithPath: "/Volumes/V1/Origin/a.pdf"),
+        parentRealURL: URL(fileURLWithPath: "/Volumes/V1/Origin"),
+        isSymlink: false,
+        realURL: URL(fileURLWithPath: "/Volumes/V1/Origin/a.pdf"),
+        volumeID: vol1
+    )
+    let srcV2 = FolderStackEngine.ResolvedDragSource(
+        url: URL(fileURLWithPath: "/Volumes/V2/Origin/b.pdf"),
+        standardizedURL: URL(fileURLWithPath: "/Volumes/V2/Origin/b.pdf"),
+        parentRealURL: URL(fileURLWithPath: "/Volumes/V2/Origin"),
+        isSymlink: false,
+        realURL: URL(fileURLWithPath: "/Volumes/V2/Origin/b.pdf"),
+        volumeID: vol2
+    )
+    expect(FolderStackEngine.negotiateBatchDropOperation(
+        actionableSources: [srcV1, srcV2],
+        destination: destV1,
+        sourceMask: [.move, .copy],
+        optionHeld: false
+    ) == .copy, "Mixed-volume batch [V1, V2] into V1 must negotiate uniform .copy for entire batch (never move V1 while announcing copy)")
+    expect(FolderStackEngine.negotiateBatchDropOperation(
+        actionableSources: [srcV1, srcV2],
+        destination: destV1,
+        sourceMask: [.move],
+        optionHeld: false
+    ) == [], "Mixed-volume batch [V1, V2] when source forbids .copy must reject the batch cleanly")
+    expect(FolderStackEngine.negotiateBatchDropOperation(
+        actionableSources: [srcV1],
+        destination: destV1,
+        sourceMask: [.move, .copy],
+        optionHeld: false
+    ) == .move, "Pure same-volume batch [V1] into V1 without Option must negotiate .move")
+
+    // 6. Root hover preference defaults to false, persists cleanly, and localizes in all 8 languages
+    let suiteName = "io.github.fgomsan.MultiScreenDock.test.v111.\(UUID().uuidString)"
+    let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+    defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+    let testSettings = DockSettings(defaults: isolatedDefaults)
+    expect(testSettings.hoverOpensFolderStacks == false, "hoverOpensFolderStacks must default to false (opt-in)")
+    testSettings.hoverOpensFolderStacks = true
+    expect(testSettings.hoverOpensFolderStacks == true, "hoverOpensFolderStacks must persist cleanly")
+    expect(!L10n.stackHoverOpensRoot.isEmpty, "Localized stackHoverOpensRoot string must be non-empty")
+}
+
+func testV1120WindowPreviewsMatchingLayoutCorridorCacheAndSettings() {
+    let screens: [NSRect] = [
+        NSRect(x: 0, y: 0, width: 1728, height: 1117),
+        NSRect(x: 1728, y: 0, width: 2560, height: 1440)
+    ]
+    let primaryH: CGFloat = 1117
+
+    // 1. AX <-> CG bipartite matching (100% public APIs, deterministic ordering: focused -> visible -> minimized)
+    let axEntries: [WindowPreviewAXRawEntry] = [
+        .init(index: 0, title: "Minimized Doc", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isMinimized: true, isFocused: false, canClose: true, canMinimize: true),
+        .init(index: 1, title: "Background Tab", frameQuartz: CGRect(x: 1850, y: 120, width: 1200, height: 800), isMinimized: false, isFocused: false, canClose: true, canMinimize: true),
+        .init(index: 2, title: "Active Window", frameQuartz: CGRect(x: 80, y: 80, width: 1100, height: 760), isMinimized: false, isFocused: true, canClose: true, canMinimize: true)
+    ]
+    let cgEntries: [WindowPreviewCGRawEntry] = [
+        .init(windowID: 501, title: "Active Window", frameQuartz: CGRect(x: 82, y: 80, width: 1100, height: 760), isOnScreen: true, layer: 0),
+        .init(windowID: 502, title: "", frameQuartz: CGRect(x: 1852, y: 121, width: 1200, height: 800), isOnScreen: true, layer: 0),
+        .init(windowID: 503, title: "Tiny Helper", frameQuartz: CGRect(x: 0, y: 0, width: 40, height: 30), isOnScreen: true, layer: 0),
+        .init(windowID: 504, title: "Floating Palette", frameQuartz: CGRect(x: 200, y: 200, width: 400, height: 300), isOnScreen: true, layer: 3),
+        .init(windowID: 505, title: "Other Space Window", frameQuartz: CGRect(x: 2000, y: 150, width: 1000, height: 700), isOnScreen: true, layer: 0)
+    ]
+
+    let merged = WindowPreviewMath.mergeWindows(
+        pid: 4242,
+        appName: "Safari",
+        axWindows: axEntries,
+        cgWindows: cgEntries,
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH
+    )
+    expect(merged.descriptors.count == 4, "Should include 3 AX windows + 1 unmatched on-screen layer-0 CG window, skipping tiny & layer-3 helpers")
+    expect(merged.descriptors[0].title == "Active Window" && merged.descriptors[0].windowID == 501 && merged.descriptors[0].isFocused,
+           "Focused window must sort first and pair with CGWindowID 501")
+    expect(merged.descriptors[0].screenIndex == 1, "Active Window on primary display must report Display 1")
+    expect(merged.descriptors[1].windowID == 502 && merged.descriptors[1].screenIndex == 2,
+           "Frame proximity match must pair Background Tab with untitled CGWindowID 502 on Display 2")
+    expect(merged.descriptors[2].windowID == 505 && merged.descriptors[2].title == "Other Space Window" && !merged.descriptors[2].canRaise,
+           "Unmatched CG window should remain selectable with app activation fallback")
+    expect(merged.descriptors[3].isMinimized && merged.descriptors[3].screenIndex == nil,
+           "Minimized window must sort last with nil display index")
+    expect(merged.matchedAXIndicesByDescriptorID[merged.descriptors[0].id] == 2,
+           "Matched AX index map must preserve original AX index for Active Window")
+
+    // 1b. Regression (Codex Round 2 P1): swapped-position windows A & B with distinct titles MUST pair by title (A->101, B->102), NEVER cross-wire by geometry!
+    let swappedAX: [WindowPreviewAXRawEntry] = [
+        .init(index: 0, title: "Doc A", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isMinimized: false, isFocused: false, canClose: true, canMinimize: true),
+        .init(index: 1, title: "Doc B", frameQuartz: CGRect(x: 1000, y: 100, width: 900, height: 700), isMinimized: false, isFocused: false, canClose: true, canMinimize: true)
+    ]
+    let swappedCG: [WindowPreviewCGRawEntry] = [
+        .init(windowID: 101, title: "Doc A", frameQuartz: CGRect(x: 1000, y: 100, width: 900, height: 700), isOnScreen: true, layer: 0),
+        .init(windowID: 102, title: "Doc B", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isOnScreen: true, layer: 0)
+    ]
+    let swappedMerged = WindowPreviewMath.mergeWindows(
+        pid: 4242,
+        appName: "Pages",
+        axWindows: swappedAX,
+        cgWindows: swappedCG,
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH
+    )
+    expect(swappedMerged.descriptors.count == 2, "Swapped A & B must produce 2 accurately paired descriptors")
+    if let dA = swappedMerged.descriptors.first(where: { $0.title == "Doc A" }),
+       let dB = swappedMerged.descriptors.first(where: { $0.title == "Doc B" }) {
+        expect(dA.windowID == 101 && dB.windowID == 102,
+               "Swapped positions with distinct titles MUST pair Doc A -> 101 and Doc B -> 102 (never cross-wire by geometry)")
+    } else {
+        expect(false, "Expected Doc A and Doc B in swapped merge")
+    }
+
+    // 1c. Regression (Codex Round 2 P1): contradictory non-empty titles at the EXACT same frame MUST NOT pair!
+    let conflictAX: [WindowPreviewAXRawEntry] = [
+        .init(index: 0, title: "Window Alpha", frameQuartz: CGRect(x: 200, y: 200, width: 800, height: 600), isMinimized: false, isFocused: false, canClose: true, canMinimize: true)
+    ]
+    let conflictCG: [WindowPreviewCGRawEntry] = [
+        .init(windowID: 777, title: "Window Beta", frameQuartz: CGRect(x: 200, y: 200, width: 800, height: 600), isOnScreen: true, layer: 0)
+    ]
+    let conflictMerged = WindowPreviewMath.mergeWindows(
+        pid: 4242,
+        appName: "Editor",
+        axWindows: conflictAX,
+        cgWindows: conflictCG,
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH
+    )
+    expect(conflictMerged.descriptors.count == 2, "Contradictory titles at identical frame must remain separate")
+    expect(conflictMerged.descriptors.first(where: { $0.title == "Window Alpha" })?.windowID == 0,
+           "Window Alpha must NOT inherit contradictory Window Beta thumbnail ID 777")
+    expect(conflictMerged.descriptors.first(where: { $0.windowID == 777 })?.canClose == false,
+           "Window Beta CG entry must NOT inherit contradictory Window Alpha destructive Close action")
+
+    // 1c-bis. Regression (Codex Round 3 P1): duplicate identical titles at identical frames with inverted CG order MUST NOT guess by array index!
+    let dupTitleAX: [WindowPreviewAXRawEntry] = [
+        .init(index: 0, title: "Informe", frameQuartz: CGRect(x: 300, y: 200, width: 900, height: 700), isMinimized: false, isFocused: false, canClose: true, canMinimize: true),
+        .init(index: 1, title: "Informe", frameQuartz: CGRect(x: 300, y: 200, width: 900, height: 700), isMinimized: false, isFocused: false, canClose: true, canMinimize: true)
+    ]
+    let dupTitleCG: [WindowPreviewCGRawEntry] = [
+        .init(windowID: 802, title: "Informe", frameQuartz: CGRect(x: 300, y: 200, width: 900, height: 700), isOnScreen: true, layer: 0),
+        .init(windowID: 801, title: "Informe", frameQuartz: CGRect(x: 300, y: 200, width: 900, height: 700), isOnScreen: true, layer: 0)
+    ]
+    let dupTitleMerged = WindowPreviewMath.mergeWindows(
+        pid: 4242,
+        appName: "Word",
+        axWindows: dupTitleAX,
+        cgWindows: dupTitleCG,
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH
+    )
+    expect(dupTitleMerged.descriptors.count == 4,
+           "Duplicate identical titles at identical frames must reject ambiguous pairing rather than guessing by array index")
+    expect(dupTitleMerged.descriptors.filter { $0.canClose && $0.windowID > 0 }.isEmpty,
+           "No ambiguous duplicate-title/duplicate-frame entry may bind a live thumbnail windowID to destructive Close actions")
+
+    // 1c-ter. Regression (Codex Round 4 P1): cascading runner-up ties (AX x=99,101 vs CG x=100,97,97 all titled "Informe") MUST NOT fall through to Y/Z!
+    let cascadeTieAX: [WindowPreviewAXRawEntry] = [
+        .init(index: 0, title: "Informe", frameQuartz: CGRect(x: 99, y: 200, width: 900, height: 700), isMinimized: false, isFocused: false, canClose: true, canMinimize: true),
+        .init(index: 1, title: "Informe", frameQuartz: CGRect(x: 101, y: 200, width: 900, height: 700), isMinimized: false, isFocused: false, canClose: true, canMinimize: true)
+    ]
+    let cascadeTieCG: [WindowPreviewCGRawEntry] = [
+        .init(windowID: 901, title: "Informe", frameQuartz: CGRect(x: 100, y: 200, width: 900, height: 700), isOnScreen: true, layer: 0),
+        .init(windowID: 902, title: "Informe", frameQuartz: CGRect(x: 97, y: 200, width: 900, height: 700), isOnScreen: true, layer: 0),
+        .init(windowID: 903, title: "Informe", frameQuartz: CGRect(x: 97, y: 200, width: 900, height: 700), isOnScreen: true, layer: 0)
+    ]
+    let cascadeTieMerged = WindowPreviewMath.mergeWindows(
+        pid: 4242,
+        appName: "Word",
+        axWindows: cascadeTieAX,
+        cgWindows: cascadeTieCG,
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH
+    )
+    expect(cascadeTieMerged.descriptors.filter { $0.canClose && $0.windowID > 0 }.isEmpty,
+           "Strict mutual-unique-best matching must never cascade down to tied runner-up CG windows (Y/Z)")
+    expect(cascadeTieMerged.descriptors.count == 5,
+           "All 2 AX windows and 3 CG windows must remain cleanly separated when top candidate X ties")
+
+    // 1d. Regression (Codex Round 1 P1): ambiguous single-remaining AX + CG windows with different frames & titles MUST NOT cross-pair!
+    let ambiguousAX: [WindowPreviewAXRawEntry] = [
+        .init(index: 0, title: "Secret Draft A", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isMinimized: false, isFocused: false, canClose: true, canMinimize: true)
+    ]
+    let ambiguousCG: [WindowPreviewCGRawEntry] = [
+        .init(windowID: 999, title: "Completely Different Window B", frameQuartz: CGRect(x: 1900, y: 200, width: 1200, height: 800), isOnScreen: true, layer: 0)
+    ]
+    let ambiguousMerged = WindowPreviewMath.mergeWindows(
+        pid: 4242,
+        appName: "Notes",
+        axWindows: ambiguousAX,
+        cgWindows: ambiguousCG,
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH
+    )
+    expect(ambiguousMerged.descriptors.count == 2,
+           "Ambiguous mismatched single AX and single CG window must remain separate rather than cross-pairing thumbnail B to action A")
+    if let descA = ambiguousMerged.descriptors.first(where: { $0.title == "Secret Draft A" }),
+       let descB = ambiguousMerged.descriptors.first(where: { $0.windowID == 999 }) {
+        expect(descA.windowID == 0 && descA.canClose, "Unmatched AX window keeps its AX actions with windowID == 0 (no wrong thumbnail)")
+        expect(descB.title == "Completely Different Window B" && !descB.canClose && !descB.canRaise,
+               "Unmatched CG window keeps its thumbnail windowID without destructive AX actions")
+    } else {
+        expect(false, "Expected both separate descriptors A and B in ambiguous merge")
+    }
+
+    // 2. Capture pixel sizing preserves aspect ratio and stays inside Retina bounds
+    let widePx = WindowPreviewMath.capturePixelSize(forWindowFrame: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+    expect(widePx.width == 448 && widePx.height == 252, "16:9 capture should scale cleanly to 448x252 without stretching")
+    let tallPx = WindowPreviewMath.capturePixelSize(forWindowFrame: CGRect(x: 0, y: 0, width: 600, height: 1200))
+    expect(tallPx.height == 280 && tallPx.width == 140, "Tall portrait capture should preserve 1:2 ratio inside 280 px max height")
+    let minPx = WindowPreviewMath.capturePixelSize(forWindowFrame: CGRect(x: 0, y: 0, width: 2000, height: 80))
+    expect(minPx.width <= 448 && minPx.height >= 64, "Ultra-thin window must clamp minimum capture height >= 64 px")
+
+    // 3. Popover layout math across Bottom, Left, Right edges + clamping + scroll activation + footer spacing
+    let visible = NSRect(x: 0, y: 0, width: 1280, height: 800)
+    let bottomAnchor = NSRect(x: 1180, y: 10, width: 44, height: 44)
+    let bottomBar = NSRect(x: 340, y: 6, width: 920, height: 56)
+    let bottomLayout = WindowPreviewMath.computePopoverLayout(
+        cardCount: 3,
+        useThumbnailCards: true,
+        hasFooterHint: false,
+        anchorScreenRect: bottomAnchor,
+        dockBarScreenRect: bottomBar,
+        screenVisibleFrame: visible,
+        edge: .bottom
+    )
+    expect(!bottomLayout.isVerticalStack && !bottomLayout.needsScroll, "3 thumbnail cards on 1280px screen should fit horizontally without scroll")
+    expect(bottomLayout.windowFrame.maxX <= visible.maxX - WindowPreviewMath.screenMargin + 0.5,
+           "Bottom popover near right edge must clamp inside visibleFrame")
+    expect(bottomLayout.windowFrame.minY >= bottomBar.maxY + WindowPreviewMath.anchorGap - 0.5,
+           "Bottom popover must float cleanly above the Dock bar")
+    expect(bottomLayout.footerFrame == nil, "No footer frame when hasFooterHint == false")
+
+    let crowdedBottom = WindowPreviewMath.computePopoverLayout(
+        cardCount: 10,
+        useThumbnailCards: true,
+        hasFooterHint: true,
+        anchorScreenRect: NSRect(x: 600, y: 10, width: 44, height: 44),
+        dockBarScreenRect: bottomBar,
+        screenVisibleFrame: visible,
+        edge: .bottom
+    )
+    expect(crowdedBottom.needsScroll, "10 thumbnail cards on 1280px screen must enable horizontal scroll")
+    expect(crowdedBottom.windowFrame.width <= visible.width - WindowPreviewMath.screenMargin * 2 + 0.5,
+           "Crowded bottom popover must never overflow visibleFrame width")
+    if let fFrame = crowdedBottom.footerFrame {
+        expect(crowdedBottom.scrollViewportFrame.minY >= fFrame.maxY + WindowPreviewMath.footerGap - 0.5,
+               "Scroll viewport must sit strictly above footer button with zero overlap")
+    } else {
+        expect(false, "Expected footerFrame when hasFooterHint == true")
+    }
+
+    let leftLayout = WindowPreviewMath.computePopoverLayout(
+        cardCount: 6,
+        useThumbnailCards: true,
+        hasFooterHint: false,
+        anchorScreenRect: NSRect(x: 10, y: 380, width: 44, height: 44),
+        dockBarScreenRect: NSRect(x: 6, y: 120, width: 56, height: 560),
+        screenVisibleFrame: visible,
+        edge: .left
+    )
+    expect(leftLayout.isVerticalStack && leftLayout.needsScroll, "6 tall cards on 800px height Left Dock must stack vertically and scroll")
+    expect(leftLayout.windowFrame.minX >= 62 + WindowPreviewMath.anchorGap - 0.5,
+           "Left Dock popover must float to the right of the Dock bar")
+    expect(leftLayout.windowFrame.minY >= visible.minY + WindowPreviewMath.screenMargin - 0.5
+        && leftLayout.windowFrame.maxY <= visible.maxY - WindowPreviewMath.screenMargin + 0.5,
+           "Left Dock popover must clamp vertically inside visibleFrame")
+
+    let rightLayout = WindowPreviewMath.computePopoverLayout(
+        cardCount: 2,
+        useThumbnailCards: false,
+        hasFooterHint: true,
+        anchorScreenRect: NSRect(x: 1226, y: 380, width: 44, height: 44),
+        dockBarScreenRect: NSRect(x: 1218, y: 120, width: 56, height: 560),
+        screenVisibleFrame: visible,
+        edge: .right
+    )
+    expect(rightLayout.isVerticalStack && !rightLayout.needsScroll, "2 compact title cards on Right Dock must stack cleanly without scroll")
+    expect(rightLayout.cardSize.height == WindowPreviewMath.compactCardHeight, "Compact fallback must use compactCardHeight")
+    expect(rightLayout.windowFrame.maxX <= 1218 - WindowPreviewMath.anchorGap + 0.5,
+           "Right Dock popover must float to the left of the Dock bar")
+
+    // 3b. Regression (Codex P2 #10): classic ("Always") scrollbar thickness must expand cross-axis viewport so cards are never clipped
+    let legacyCrowdedBottom = WindowPreviewMath.computePopoverLayout(
+        cardCount: 10,
+        useThumbnailCards: true,
+        hasFooterHint: false,
+        anchorScreenRect: NSRect(x: 600, y: 10, width: 44, height: 44),
+        dockBarScreenRect: bottomBar,
+        screenVisibleFrame: visible,
+        edge: .bottom,
+        legacyScrollerThickness: 15.0
+    )
+    expect(legacyCrowdedBottom.needsScroll, "10 cards with legacy scrollbars must scroll horizontally")
+    expect(legacyCrowdedBottom.scrollViewportFrame.height >= WindowPreviewMath.thumbCardHeight + 14.5,
+           "Classic horizontal scrollbar must add 15 pt height so bottom titles are never clipped")
+
+    let legacyCrowdedLeft = WindowPreviewMath.computePopoverLayout(
+        cardCount: 6,
+        useThumbnailCards: true,
+        hasFooterHint: false,
+        anchorScreenRect: NSRect(x: 10, y: 380, width: 44, height: 44),
+        dockBarScreenRect: NSRect(x: 6, y: 120, width: 56, height: 560),
+        screenVisibleFrame: visible,
+        edge: .left,
+        legacyScrollerThickness: 15.0
+    )
+    expect(legacyCrowdedLeft.needsScroll, "6 tall cards with legacy scrollbars on Left Dock must scroll vertically")
+    expect(legacyCrowdedLeft.scrollViewportFrame.width >= WindowPreviewMath.thumbCardWidth + 14.5,
+           "Classic vertical scrollbar must add 15 pt width so right-side close buttons are never clipped")
+
+    // 4. Trapezoidal keep-alive bridging corridor across all 3 edges (Codex P2 #5 regression)
+    let widePopoverBottom = NSRect(x: 12, y: 72, width: 1256, height: 202)
+    let midBottomAnchor = NSRect(x: 600, y: 10, width: 44, height: 44)
+    expect(WindowPreviewMath.isPointInKeepAliveCorridor(
+        point: NSPoint(x: midBottomAnchor.midX, y: 62),
+        anchorRect: midBottomAnchor,
+        popoverRect: widePopoverBottom,
+        edge: .bottom
+    ), "Pointer crossing straight up between Bottom Dock icon and popover must stay alive")
+    expect(WindowPreviewMath.isPointInKeepAliveCorridor(
+        point: NSPoint(x: 820, y: 66),
+        anchorRect: midBottomAnchor,
+        popoverRect: widePopoverBottom,
+        edge: .bottom
+    ), "Pointer moving diagonally upward toward a side card inside the trapezoid must stay alive")
+    expect(!WindowPreviewMath.isPointInKeepAliveCorridor(
+        point: NSPoint(x: 1000, y: 30),
+        anchorRect: midBottomAnchor,
+        popoverRect: widePopoverBottom,
+        edge: .bottom
+    ), "Pointer hovering a different Dock tile (e.g. Trash at x=1000, y=30) must NOT be trapped inside corridor")
+    expect(!WindowPreviewMath.isPointInKeepAliveCorridor(
+        point: NSPoint(x: 50, y: 750),
+        anchorRect: bottomAnchor,
+        popoverRect: bottomLayout.windowFrame,
+        edge: .bottom
+    ), "Pointer far away from Bottom Dock and popover must NOT stay in corridor")
+    expect(WindowPreviewMath.isPointInKeepAliveCorridor(
+        point: NSPoint(x: 66, y: 400),
+        anchorRect: NSRect(x: 10, y: 380, width: 44, height: 44),
+        popoverRect: leftLayout.windowFrame,
+        edge: .left
+    ), "Pointer crossing the gap on Left Dock must stay alive")
+    expect(!WindowPreviewMath.isPointInKeepAliveCorridor(
+        point: NSPoint(x: 24, y: 680),
+        anchorRect: NSRect(x: 10, y: 380, width: 44, height: 44),
+        popoverRect: leftLayout.windowFrame,
+        edge: .left
+    ), "Pointer on a different Left Dock tile must NOT stay in corridor")
+    expect(WindowPreviewMath.isPointInKeepAliveCorridor(
+        point: NSPoint(x: 1212, y: 400),
+        anchorRect: NSRect(x: 1226, y: 380, width: 44, height: 44),
+        popoverRect: rightLayout.windowFrame,
+        edge: .right
+    ), "Pointer crossing the gap on Right Dock must stay alive")
+
+    // 5. Thumbnail cache TTL expiration, epoch invalidation (Codex P2 #3), eviction, and clear
+    let cache = WindowPreviewThumbnailCache(ttl: 1.5, maxEntries: 2)
+    let imgA = NSImage(size: NSSize(width: 10, height: 10))
+    let imgB = NSImage(size: NSSize(width: 10, height: 10))
+    let imgC = NSImage(size: NSSize(width: 10, height: 10))
+    let keyA = WindowPreviewThumbnailCache.cacheKey(windowID: 1, frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+    let keyB = WindowPreviewThumbnailCache.cacheKey(windowID: 2, frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+    let keyC = WindowPreviewThumbnailCache.cacheKey(windowID: 3, frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+    let epoch0 = cache.currentEpoch()
+    expect(cache.store(imgA, forKey: keyA, expectedEpoch: epoch0, now: 100.0), "Store with matching epoch must succeed")
+    cache.store(imgB, forKey: keyB, expectedEpoch: epoch0, now: 100.5)
+    expect(cache.image(forKey: keyA, now: 101.0) != nil, "Thumbnail must hit cache within TTL")
+    expect(cache.image(forKey: keyA, now: 102.0) == nil, "Thumbnail must expire after TTL")
+    cache.store(imgA, forKey: keyA, now: 103.0)
+    cache.store(imgB, forKey: keyB, now: 103.2)
+    cache.store(imgC, forKey: keyC, now: 103.4)
+    expect(cache.image(forKey: keyA, now: 103.5) == nil && cache.image(forKey: keyC, now: 103.5) != nil,
+           "Cache must evict oldest entry when maxEntries is exceeded")
+    cache.clear()
+    expect(cache.image(forKey: keyC, now: 103.5) == nil, "Cache clear must remove all thumbnails")
+    expect(!cache.store(imgA, forKey: keyA, expectedEpoch: epoch0, now: 103.6),
+           "In-flight capture from pre-clear epoch must be rejected after clearCache()")
+    expect(cache.image(forKey: keyA, now: 103.6) == nil,
+           "Cache must remain empty after rejecting stale-epoch store")
+
+    // 6. Opt-in default, App Store / Sandbox strict gating, and 8-language localization
+    let suiteName = "io.github.fgomsan.MultiScreenDock.test.v112.\(UUID().uuidString)"
+    let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+    defer {
+        isolatedDefaults.removePersistentDomain(forName: suiteName)
+        DockSettings.overrideIsAppStoreBuildForTesting = nil
+        DockSettings.overrideIsSandboxedForTesting = nil
+    }
+    let testSettings = DockSettings(defaults: isolatedDefaults)
+    DockSettings.overrideIsAppStoreBuildForTesting = false
+    DockSettings.overrideIsSandboxedForTesting = false
+    expect(testSettings.showWindowPreviewsOnHover == false, "showWindowPreviewsOnHover must default to false (100% opt-in)")
+    testSettings.showWindowPreviewsOnHover = true
+    expect(testSettings.showWindowPreviewsOnHover == true, "showWindowPreviewsOnHover must persist cleanly in Direct/Homebrew builds")
+    DockSettings.overrideIsAppStoreBuildForTesting = true
+    expect(testSettings.showWindowPreviewsOnHover == false, "showWindowPreviewsOnHover must be strictly false in Mac App Store builds")
+    DockSettings.overrideIsAppStoreBuildForTesting = false
+    DockSettings.overrideIsSandboxedForTesting = true
+    expect(testSettings.showWindowPreviewsOnHover == false, "showWindowPreviewsOnHover must be strictly false in App Sandbox")
+    DockSettings.overrideIsSandboxedForTesting = false
+
+    let prevLang = DockSettings.shared.appLanguage
+    defer { DockSettings.shared.appLanguage = prevLang }
+    for lang in AppLanguage.allCases where lang != .system {
+        DockSettings.shared.appLanguage = lang
+        expect(!L10n.showWindowPreviewsOnHover.isEmpty, "L10n.showWindowPreviewsOnHover non-empty for \(lang.rawValue)")
+        expect(!L10n.windowPreviewMinimizedBadge.isEmpty, "L10n.windowPreviewMinimizedBadge non-empty for \(lang.rawValue)")
+        expect(!L10n.windowPreviewDisplayBadge(2).isEmpty, "L10n.windowPreviewDisplayBadge non-empty for \(lang.rawValue)")
+        expect(!L10n.windowPreviewCloseAction.isEmpty, "L10n.windowPreviewCloseAction non-empty for \(lang.rawValue)")
+        expect(!L10n.windowPreviewMinimizeAction.isEmpty, "L10n.windowPreviewMinimizeAction non-empty for \(lang.rawValue)")
+        expect(!L10n.windowPreviewEnableThumbnailsHint.isEmpty, "L10n.windowPreviewEnableThumbnailsHint non-empty for \(lang.rawValue)")
+        expect(!L10n.windowPreviewEnableAccessibilityHint.isEmpty, "L10n.windowPreviewEnableAccessibilityHint non-empty for \(lang.rawValue)")
+    }
+}
+
+func testV1121StaleProcessLivenessAndAccessibilityGuidance() {
+    // 1. Pure ProcessLivenessEvaluator truth table (dead Wine PID, zombie SZOMB, reused PID, sandbox EPERM)
+    expect(!ProcessLivenessEvaluator.isLiveProcess(pid: 0, isTerminated: false, launchDateEpoch: nil, kernelProbe: .alive(isZombie: false, startTimeEpoch: 1000)),
+           "PID 0 must never be treated as live")
+    expect(!ProcessLivenessEvaluator.isLiveProcess(pid: -1, isTerminated: false, launchDateEpoch: nil, kernelProbe: .alive(isZombie: false, startTimeEpoch: 1000)),
+           "Negative PID must never be treated as live")
+    expect(!ProcessLivenessEvaluator.isLiveProcess(pid: 4242, isTerminated: true, launchDateEpoch: 1000, kernelProbe: .alive(isZombie: false, startTimeEpoch: 1000)),
+           "Terminated NSRunningApplication must never be treated as live")
+    expect(!ProcessLivenessEvaluator.isLiveProcess(pid: 4242, isTerminated: false, launchDateEpoch: 1000, kernelProbe: .notFound),
+           "Stale LaunchServices entry with dead kernel PID (ESRCH) must be pruned")
+    expect(!ProcessLivenessEvaluator.isLiveProcess(pid: 4242, isTerminated: false, launchDateEpoch: 1000, kernelProbe: .alive(isZombie: true, startTimeEpoch: 1000)),
+           "Zombie kernel process (SZOMB) must be pruned even if isTerminated is false")
+    expect(!ProcessLivenessEvaluator.isLiveProcess(pid: 4242, isTerminated: false, launchDateEpoch: 1000, kernelProbe: .alive(isZombie: false, startTimeEpoch: 1500)),
+           "Reused PID whose kernel start time is >30s after launchDate must be pruned")
+    expect(ProcessLivenessEvaluator.isLiveProcess(pid: 4242, isTerminated: false, launchDateEpoch: 1000, kernelProbe: .alive(isZombie: false, startTimeEpoch: 1002)),
+           "Live non-zombie process within start-time tolerance must be kept")
+    expect(ProcessLivenessEvaluator.isLiveProcess(pid: 4242, isTerminated: false, launchDateEpoch: nil, kernelProbe: .alive(isZombie: false, startTimeEpoch: 1000)),
+           "Live process without launchDate (e.g. Finder) must be kept")
+    expect(ProcessLivenessEvaluator.isLiveProcess(pid: 4242, isTerminated: false, launchDateEpoch: 1000, kernelProbe: .permissionDenied),
+           "Sandbox EPERM probe fallback must preserve non-terminated app")
+
+    // 2. Real macOS kernel probe on current test process & impossible dead PID
+    let selfPID = ProcessInfo.processInfo.processIdentifier
+    let selfProbe = DockModelReader.probeKernelProcess(selfPID)
+    switch selfProbe {
+    case .alive(let isZombie, let startSec):
+        expect(!isZombie, "Current running test process must not be reported as zombie")
+        expect((startSec ?? 0) > 0, "Current running test process must report a valid kernel start timestamp")
+    default:
+        expect(false, "Current running test process must probe as .alive, got \(selfProbe)")
+    }
+    expect(DockModelReader.probeKernelProcess(-1) == .notFound, "probeKernelProcess(-1) must return .notFound")
+    expect(DockModelReader.probeKernelProcess(0) == .notFound, "probeKernelProcess(0) must return .notFound")
+    expect(DockModelReader.probeKernelProcess(999_999) == .notFound, "probeKernelProcess(999999) must return .notFound")
+    expect(DockModelReader.isLiveRunningApplication(NSRunningApplication.current),
+           "NSRunningApplication.current must pass isLiveRunningApplication")
+    let sig1 = DockModelReader.shared.liveRegularAppsSignature()
+    let sig2 = DockModelReader.shared.liveRegularAppsSignature()
+    expect(sig1.contains("#"), "liveRegularAppsSignature must encode frontmost PID and regular entries")
+    expect(sig1 == sig2, "Consecutive liveRegularAppsSignature calls must be deterministic")
+
+    // 3. Accessibility guidance localization across all 8 languages
+    let prevLang = DockSettings.shared.appLanguage
+    defer { DockSettings.shared.appLanguage = prevLang }
+    for lang in AppLanguage.allCases where lang != .system {
+        DockSettings.shared.appLanguage = lang
+        expect(!L10n.accessibilityRequiredTitle.isEmpty, "L10n.accessibilityRequiredTitle non-empty for \(lang.rawValue)")
+        let msg = L10n.accessibilityRequiredMessage(L10n.showNotificationBadges)
+        expect(!msg.isEmpty && msg.contains(L10n.showNotificationBadges),
+               "L10n.accessibilityRequiredMessage must embed feature name for \(lang.rawValue)")
+        expect(!L10n.openAccessibilitySettings.isEmpty, "L10n.openAccessibilitySettings non-empty for \(lang.rawValue)")
+        expect(!L10n.laterButton.isEmpty, "L10n.laterButton non-empty for \(lang.rawValue)")
+    }
+}
+
+func testV1122PreviewDeduplicationAndMinimizedThumbnails() {
+    let primaryH: CGFloat = 1440
+    let screens: [NSRect] = [
+        NSRect(x: 0, y: 0, width: 2560, height: 1440),
+        NSRect(x: 2560, y: 0, width: 2560, height: 1440)
+    ]
+
+    // 1. Apple Mail (#14 shot2): AX subtitle ("Toutes les boîtes – 4608 messages") + CG base title ("Toutes les boîtes")
+    //    + hidden off-screen cached sheet ("Nettoyage de Mail iCloud", isOnScreen=false) must merge into ONE card!
+    let mailAX: [WindowPreviewAXRawEntry] = [
+        .init(index: 0, title: "Toutes les boîtes – 4608 messages, 2 non lus", frameQuartz: CGRect(x: 120, y: 80, width: 1400, height: 900), isMinimized: false, isFocused: true, canClose: true, canMinimize: true)
+    ]
+    let mailCG: [WindowPreviewCGRawEntry] = [
+        .init(windowID: 2001, title: "Toutes les boîtes", frameQuartz: CGRect(x: 120, y: 80, width: 1400, height: 900), isOnScreen: true, layer: 0),
+        .init(windowID: 2002, title: "Nettoyage de Mail iCloud", frameQuartz: CGRect(x: 500, y: 200, width: 620, height: 740), isOnScreen: false, layer: 0)
+    ]
+    let mailMerged = WindowPreviewMath.mergeWindows(
+        pid: 1111,
+        appName: "Mail",
+        axWindows: mailAX,
+        cgWindows: mailCG,
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH
+    )
+    expect(mailMerged.descriptors.count == 1, "Mail single open window + off-screen sheet must produce exactly 1 preview card, got \(mailMerged.descriptors.count)")
+    expect(mailMerged.descriptors.first?.windowID == 2001, "Mail card must bind live CGWindowID 2001")
+    expect(mailMerged.descriptors.first?.canClose == true, "Mail card must retain AX Close/Minimize actions")
+
+    // 2. ChatGPT (#14 shot3): AX generic app title ("ChatGPT") + CG conversation title ("Lancer le tri Google Drive")
+    //    at exact same frame must merge into ONE card preferring the specific CG title!
+    let chatAX: [WindowPreviewAXRawEntry] = [
+        .init(index: 0, title: "ChatGPT", frameQuartz: CGRect(x: 300, y: 100, width: 1200, height: 850), isMinimized: false, isFocused: true, canClose: true, canMinimize: true)
+    ]
+    let chatCG: [WindowPreviewCGRawEntry] = [
+        .init(windowID: 3001, title: "Lancer le tri Google Drive", frameQuartz: CGRect(x: 300, y: 100, width: 1200, height: 850), isOnScreen: true, layer: 0)
+    ]
+    let chatMerged = WindowPreviewMath.mergeWindows(
+        pid: 2222,
+        appName: "ChatGPT",
+        axWindows: chatAX,
+        cgWindows: chatCG,
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH
+    )
+    expect(chatMerged.descriptors.count == 1, "ChatGPT single window must merge into 1 preview card, got \(chatMerged.descriptors.count)")
+    expect(chatMerged.descriptors.first?.windowID == 3001, "ChatGPT card must bind CGWindowID 3001")
+    expect(chatMerged.descriptors.first?.title == "Lancer le tri Google Drive",
+           "ChatGPT card must display the specific CG conversation title instead of generic app name")
+
+    // 3. Electron / Claude hidden backing clone at identical frame (onScreen=false vs onScreen=true) + hidden helpers
+    let claudeAX: [WindowPreviewAXRawEntry] = [
+        .init(index: 0, title: "Claude", frameQuartz: CGRect(x: 200, y: 60, width: 1542, height: 962), isMinimized: false, isFocused: true, canClose: true, canMinimize: true)
+    ]
+    let claudeCG: [WindowPreviewCGRawEntry] = [
+        .init(windowID: 4001, title: "", frameQuartz: CGRect(x: 200, y: 60, width: 1542, height: 962), isOnScreen: false, layer: 0),
+        .init(windowID: 4002, title: "", frameQuartz: CGRect(x: 200, y: 60, width: 1542, height: 962), isOnScreen: true, layer: 0),
+        .init(windowID: 4003, title: "", frameQuartz: CGRect(x: 400, y: 200, width: 900, height: 700), isOnScreen: false, layer: 0)
+    ]
+    let claudeMerged = WindowPreviewMath.mergeWindows(
+        pid: 3333,
+        appName: "Claude",
+        axWindows: claudeAX,
+        cgWindows: claudeCG,
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH
+    )
+    expect(claudeMerged.descriptors.count == 1, "Electron app with hidden backing clone + helpers must produce 1 card, got \(claudeMerged.descriptors.count)")
+    expect(claudeMerged.descriptors.first?.windowID == 4002,
+           "State alignment bonus must select on-screen CGWindowID 4002 over hidden clone 4001")
+
+    // 4. App with 0 AX windows + 1 hidden off-screen CG window (Obsidian) must produce 0 phantom cards!
+    let obsidianMerged = WindowPreviewMath.mergeWindows(
+        pid: 4444,
+        appName: "Obsidian",
+        axWindows: [],
+        cgWindows: [
+            .init(windowID: 5001, title: "", frameQuartz: CGRect(x: 0, y: 617, width: 500, height: 500), isOnScreen: false, layer: 0)
+        ],
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH
+    )
+    expect(obsidianMerged.descriptors.isEmpty, "Hidden off-screen CG window with 0 AX windows must produce 0 phantom cards")
+
+    // 5. Minimized Music / Outlook window (#14 shot1) must pair with its off-screen CGWindowID for thumbnail capture!
+    let musicAX: [WindowPreviewAXRawEntry] = [
+        .init(index: 0, title: "Musique", frameQuartz: CGRect(x: 150, y: 120, width: 1100, height: 760), isMinimized: true, isFocused: false, canClose: true, canMinimize: true)
+    ]
+    let musicCG: [WindowPreviewCGRawEntry] = [
+        .init(windowID: 6001, title: "", frameQuartz: CGRect(x: 150, y: 120, width: 1100, height: 760), isOnScreen: false, layer: 0)
+    ]
+    let musicMerged = WindowPreviewMath.mergeWindows(
+        pid: 5555,
+        appName: "Musique",
+        axWindows: musicAX,
+        cgWindows: musicCG,
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH
+    )
+    expect(musicMerged.descriptors.count == 1, "Minimized Music window must produce 1 card")
+    expect(musicMerged.descriptors.first?.windowID == 6001 && musicMerged.descriptors.first?.isMinimized == true,
+           "Minimized Music window must bind its exact off-screen CGWindowID 6001 for live/cached thumbnail preview")
+
+    // 6. Safety invariants (Codex v1.12.2 Round 1 P1/P2 regressions):
+    // 6a. Two identical-frame ChatGPT windows MUST remain unpaired
+    let twoChatAX: [WindowPreviewAXRawEntry] = [
+        .init(index: 0, title: "ChatGPT", frameQuartz: CGRect(x: 300, y: 100, width: 1200, height: 850), isMinimized: false, isFocused: false, canClose: true, canMinimize: true),
+        .init(index: 1, title: "ChatGPT", frameQuartz: CGRect(x: 300, y: 100, width: 1200, height: 850), isMinimized: false, isFocused: false, canClose: true, canMinimize: true)
+    ]
+    let twoChatCG: [WindowPreviewCGRawEntry] = [
+        .init(windowID: 7001, title: "Thread A", frameQuartz: CGRect(x: 300, y: 100, width: 1200, height: 850), isOnScreen: true, layer: 0),
+        .init(windowID: 7002, title: "Thread B", frameQuartz: CGRect(x: 300, y: 100, width: 1200, height: 850), isOnScreen: true, layer: 0)
+    ]
+    let twoChatMerged = WindowPreviewMath.mergeWindows(
+        pid: 6666,
+        appName: "ChatGPT",
+        axWindows: twoChatAX,
+        cgWindows: twoChatCG,
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH
+    )
+    expect(twoChatMerged.descriptors.filter { $0.canClose && $0.windowID > 0 }.isEmpty,
+           "Two generic-title windows at identical frames must remain unpaired rather than guessing Close bindings")
+
+    // 6b. Codex P1 #1: AX A="ChatGPT"@x=100 MUST pick CG A="ChatGPT"@x=1000 (exact title) over CG B="Thread B"@x=100!
+    let movedChatMerged = WindowPreviewMath.mergeWindows(
+        pid: 6667,
+        appName: "ChatGPT",
+        axWindows: [
+            .init(index: 0, title: "ChatGPT", frameQuartz: CGRect(x: 100, y: 100, width: 1200, height: 850), isMinimized: false, isFocused: true, canClose: true, canMinimize: true)
+        ],
+        cgWindows: [
+            .init(windowID: 7101, title: "ChatGPT", frameQuartz: CGRect(x: 1000, y: 100, width: 1200, height: 850), isOnScreen: true, layer: 0),
+            .init(windowID: 7102, title: "Thread B", frameQuartz: CGRect(x: 100, y: 100, width: 1200, height: 850), isOnScreen: true, layer: 0)
+        ],
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH
+    )
+    expect(movedChatMerged.descriptors.first(where: { $0.canClose })?.windowID == 7101,
+           "Exact title CG A (7101) MUST beat relaxed genericAppName CG B (7102) even when CG B sits at x=100")
+
+    // 6c. Codex P1 #1b: Partial AX enumeration (axEnumerationComplete=false) must disable relaxed prefix & genericAppName matching!
+    let partialAXMerged = WindowPreviewMath.mergeWindows(
+        pid: 6668,
+        appName: "Mail",
+        axWindows: [
+            .init(index: 0, title: "Budget", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isMinimized: false, isFocused: false, canClose: true, canMinimize: true)
+        ],
+        cgWindows: [
+            .init(windowID: 7201, title: "Budget – draft – Edited", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isOnScreen: true, layer: 0)
+        ],
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH,
+        axEnumerationComplete: false
+    )
+    expect(partialAXMerged.descriptors.filter { $0.canClose && $0.windowID > 0 }.isEmpty,
+           "Incomplete AX enumeration must disable relaxed prefix matching to prevent cross-window Close binding")
+
+    // 6d. Codex P1 #2 + Round 2 P1 #1: Off-screen exact-frame CG A (x=100) must beat same-title visible CG B
+    //     both 7pt away (x=107) AND 1pt away (x=101) without shadow classification discarding real Space windows!
+    let spaceOverlapMerged = WindowPreviewMath.mergeWindows(
+        pid: 6669,
+        appName: "Pages",
+        axWindows: [
+            .init(index: 0, title: "Report", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isMinimized: false, isFocused: false, canClose: true, canMinimize: true)
+        ],
+        cgWindows: [
+            .init(windowID: 7301, title: "Report", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isOnScreen: false, layer: 0),
+            .init(windowID: 7302, title: "Report", frameQuartz: CGRect(x: 101, y: 100, width: 900, height: 700), isOnScreen: true, layer: 0)
+        ],
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH
+    )
+    expect(spaceOverlapMerged.descriptors.first(where: { $0.canClose })?.windowID == 7301,
+           "Exact-frame off-screen CG A (7301) must win over 1pt-offset on-screen CG B (7302) without shadow false-positive")
+
+    // 6d-bis. Codex Round 2 P1 #2: Swapped-snapshot competing prefix family (complete AX!) MUST refuse cross-binding!
+    let swappedPrefixMerged = WindowPreviewMath.mergeWindows(
+        pid: 6672,
+        appName: "Pages",
+        axWindows: [
+            .init(index: 0, title: "Budget", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isMinimized: false, isFocused: false, canClose: true, canMinimize: true),
+            .init(index: 1, title: "Budget – draft", frameQuartz: CGRect(x: 1000, y: 100, width: 900, height: 700), isMinimized: false, isFocused: false, canClose: true, canMinimize: true)
+        ],
+        cgWindows: [
+            .init(windowID: 7601, title: "Budget – 12 items", frameQuartz: CGRect(x: 1000, y: 100, width: 900, height: 700), isOnScreen: true, layer: 0),
+            .init(windowID: 7602, title: "Budget – draft – Edited", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isOnScreen: true, layer: 0)
+        ],
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH,
+        axEnumerationComplete: true
+    )
+    expect(swappedPrefixMerged.descriptors.filter { $0.canClose && $0.windowID > 0 }.isEmpty,
+           "Competing prefix title family across swapped snapshots must refuse relaxed Close/Minimize binding even when AX is complete")
+
+    let minVsVisMerged = WindowPreviewMath.mergeWindows(
+        pid: 6670,
+        appName: "Safari",
+        axWindows: [
+            .init(index: 0, title: "Minimized Doc", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isMinimized: true, isFocused: false, canClose: true, canMinimize: true)
+        ],
+        cgWindows: [
+            .init(windowID: 7401, title: "", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isOnScreen: true, layer: 0)
+        ],
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH
+    )
+    expect(minVsVisMerged.descriptors.first(where: { $0.isMinimized })?.windowID == 0,
+           "Minimized AX window must NEVER bind to an on-screen CG window")
+
+    // 6e. Codex P2 #5: Named hidden Electron clone (AX="Claude", hidden CG="Claude", visible CG="Conversation" at identical frame)
+    let namedCloneMerged = WindowPreviewMath.mergeWindows(
+        pid: 6671,
+        appName: "Claude",
+        axWindows: [
+            .init(index: 0, title: "Claude", frameQuartz: CGRect(x: 200, y: 60, width: 1542, height: 962), isMinimized: false, isFocused: true, canClose: true, canMinimize: true)
+        ],
+        cgWindows: [
+            .init(windowID: 7501, title: "Claude", frameQuartz: CGRect(x: 200, y: 60, width: 1542, height: 962), isOnScreen: false, layer: 0),
+            .init(windowID: 7502, title: "Conversation", frameQuartz: CGRect(x: 200, y: 60, width: 1542, height: 962), isOnScreen: true, layer: 0)
+        ],
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH
+    )
+    expect(namedCloneMerged.descriptors.count == 1 && namedCloneMerged.descriptors.first?.windowID == 7502 && namedCloneMerged.descriptors.first?.title == "Conversation",
+           "Named hidden Electron clone (7501) at identical frame must be excluded so AX binds visible window 7502 ('Conversation') in 1 card")
+
+    // 6f. Codex Round 3 P1 #1: Unknown minimized state (isMinimizedKnown=false) must NOT bind via .oneEmpty to on-screen CG!
+    let unknownMinMerged = WindowPreviewMath.mergeWindows(
+        pid: 6673,
+        appName: "Safari",
+        axWindows: [
+            .init(index: 0, title: "Unknown State Doc", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isMinimized: false, isMinimizedKnown: false, isFocused: false, canClose: true, canMinimize: true)
+        ],
+        cgWindows: [
+            .init(windowID: 7701, title: "", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isOnScreen: true, layer: 0)
+        ],
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH,
+        axEnumerationComplete: false
+    )
+    expect(unknownMinMerged.descriptors.first(where: { $0.canClose })?.windowID == 0,
+           "AX window with unreadable minimized state (isMinimizedKnown=false) must not bind via .oneEmpty to an on-screen CG window")
+
+    // 6g. Codex Round 3 P1 #2: CG-only helper window C@2000 must NOT cause real off-Space AX A='Claude'@100 to be
+    //     classified as a hidden clone and cross-bound to on-screen untitled CG B@100!
+    let helperCloneTrapMerged = WindowPreviewMath.mergeWindows(
+        pid: 6674,
+        appName: "Claude",
+        axWindows: [
+            .init(index: 0, title: "Claude", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isMinimized: false, isFocused: false, canClose: true, canMinimize: true),
+            .init(index: 1, title: "Report", frameQuartz: CGRect(x: 1000, y: 100, width: 900, height: 700), isMinimized: false, isFocused: false, canClose: true, canMinimize: true)
+        ],
+        cgWindows: [
+            .init(windowID: 7801, title: "Claude", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isOnScreen: false, layer: 0),
+            .init(windowID: 7802, title: "", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isOnScreen: true, layer: 0),
+            .init(windowID: 7803, title: "Helper", frameQuartz: CGRect(x: 2000, y: 100, width: 900, height: 700), isOnScreen: true, layer: 0)
+        ],
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH,
+        axEnumerationComplete: true
+    )
+    expect(helperCloneTrapMerged.descriptors.first(where: { $0.title == "Claude" && $0.canClose })?.windowID == 7801,
+           "CG-only helper C@2000 must not let off-screen real window A (7801) be discarded in favor of untitled CG B (7802)")
+
+    // 6h. Codex Round 4 P1 #1: Unknown minimized state with duplicate exact titles ('Report') MUST neither commit
+    //     a cross-window pair itself nor let sibling AX B steal CG A!
+    let unknownMinDupTitleMerged = WindowPreviewMath.mergeWindows(
+        pid: 6675,
+        appName: "Pages",
+        axWindows: [
+            .init(index: 0, title: "Report", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isMinimized: false, isMinimizedKnown: false, isFocused: false, canClose: true, canMinimize: true),
+            .init(index: 1, title: "Report", frameQuartz: CGRect(x: 102, y: 100, width: 900, height: 700), isMinimized: false, isMinimizedKnown: true, isFocused: false, canClose: true, canMinimize: true)
+        ],
+        cgWindows: [
+            .init(windowID: 7901, title: "Report", frameQuartz: CGRect(x: 101, y: 100, width: 900, height: 700), isOnScreen: false, layer: 0),
+            .init(windowID: 7902, title: "Report", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isOnScreen: true, layer: 0)
+        ],
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH,
+        axEnumerationComplete: false
+    )
+    expect(unknownMinDupTitleMerged.descriptors.filter { $0.canClose && $0.windowID > 0 }.isEmpty,
+           "Unknown minimized state with duplicate exact titles must block both A->B and sibling B->A cross-window matches")
+
+    // 6h-bis. Codex Round 5 P1: Moving CG 7901 to x=102 (so known AX B out-scores unknown AX A by 1000 vs 998)
+    //         MUST STILL be unconditionally vetoed by compatible unknown-state AX A regardless of geometry score!
+    let unknownMinOutscoreVeto = WindowPreviewMath.mergeWindows(
+        pid: 6677,
+        appName: "Pages",
+        axWindows: [
+            .init(index: 0, title: "Report", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isMinimized: false, isMinimizedKnown: false, isFocused: false, canClose: true, canMinimize: true),
+            .init(index: 1, title: "Report", frameQuartz: CGRect(x: 102, y: 100, width: 900, height: 700), isMinimized: false, isMinimizedKnown: true, isFocused: false, canClose: true, canMinimize: true),
+            .init(index: 2, title: "Invoice", frameQuartz: CGRect(x: 600, y: 100, width: 900, height: 700), isMinimized: false, isMinimizedKnown: true, isFocused: false, canClose: true, canMinimize: true)
+        ],
+        cgWindows: [
+            .init(windowID: 7901, title: "Report", frameQuartz: CGRect(x: 102, y: 100, width: 900, height: 700), isOnScreen: false, layer: 0),
+            .init(windowID: 7902, title: "Report", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isOnScreen: true, layer: 0),
+            .init(windowID: 7903, title: "Invoice", frameQuartz: CGRect(x: 600, y: 100, width: 900, height: 700), isOnScreen: true, layer: 0)
+        ],
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH,
+        axEnumerationComplete: false
+    )
+    expect(unknownMinOutscoreVeto.descriptors.filter { $0.title == "Report" && $0.canClose && $0.windowID > 0 }.isEmpty,
+           "Compatible unknown-state AX competitor must unconditionally veto sibling B->7901 even when B out-scores A")
+    expect(unknownMinOutscoreVeto.descriptors.first(where: { $0.title == "Invoice" && $0.canClose })?.windowID == 7903,
+           "Conflicting-title unrelated window ('Invoice') must still bind cleanly when another window has unknown minimized state")
+
+    // 6i. Codex Round 4 P1 #2: Two non-minimized AX windows sharing one on-screen CG frame (with an unrelated helper
+    //     at x=2000) MUST NOT satisfy clone coverage or suppress real off-Space CG A!
+    let sharedCounterpartCloneTrap = WindowPreviewMath.mergeWindows(
+        pid: 6676,
+        appName: "Claude",
+        axWindows: [
+            .init(index: 0, title: "Doc A", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isMinimized: false, isFocused: false, canClose: true, canMinimize: true),
+            .init(index: 1, title: "Doc B", frameQuartz: CGRect(x: 101, y: 100, width: 900, height: 700), isMinimized: false, isFocused: false, canClose: true, canMinimize: true)
+        ],
+        cgWindows: [
+            .init(windowID: 7911, title: "", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isOnScreen: false, layer: 0),
+            .init(windowID: 7912, title: "", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isOnScreen: true, layer: 0),
+            .init(windowID: 7913, title: "Helper", frameQuartz: CGRect(x: 2000, y: 100, width: 900, height: 700), isOnScreen: true, layer: 0)
+        ],
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH,
+        axEnumerationComplete: true
+    )
+    expect(sharedCounterpartCloneTrap.descriptors.filter { $0.canClose && $0.windowID > 0 }.isEmpty,
+           "Two AX windows sharing a single on-screen CG frame must fail unique 1-to-1 clone coverage so CG A is not suppressed")
+
+    // 6j. Codex 0.180 P1 #1: Minimized AX A sharing frame with visible AX B MUST NOT claim B's identified hidden clone!
+    let minimizedCannotClaimClone = WindowPreviewMath.mergeWindows(
+        pid: 6678,
+        appName: "Claude",
+        axWindows: [
+            .init(index: 0, title: "Doc A", frameQuartz: CGRect(x: 200, y: 60, width: 1200, height: 800), isMinimized: true, isFocused: false, canClose: true, canMinimize: true),
+            .init(index: 1, title: "Doc B", frameQuartz: CGRect(x: 200, y: 60, width: 1200, height: 800), isMinimized: false, isFocused: true, canClose: true, canMinimize: true)
+        ],
+        cgWindows: [
+            .init(windowID: 7921, title: "", frameQuartz: CGRect(x: 200, y: 60, width: 1200, height: 800), isOnScreen: true, layer: 0),
+            .init(windowID: 7922, title: "", frameQuartz: CGRect(x: 200, y: 60, width: 1200, height: 800), isOnScreen: false, layer: 0)
+        ],
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH,
+        axEnumerationComplete: true
+    )
+    expect(minimizedCannotClaimClone.descriptors.first(where: { $0.title == "Doc B" })?.windowID == 7921,
+           "Visible AX B must still bind its own on-screen CG 7921")
+    expect(minimizedCannotClaimClone.descriptors.first(where: { $0.title == "Doc A" && $0.isMinimized })?.windowID == 0,
+           "Minimized AX A sharing frame with visible AX B must NEVER claim B's identified hidden clone 7922")
+
+    // 6k. Codex 0.180 P1 #2: Minimized AX A ('Budget') MUST be vetoed from prefix-matching off-Space non-minimized
+    //     AX B's CG ('Budget – draft – Edited') even though A and B have different isMinimized states!
+    let mixedMinimizedOffSpacePrefixVeto = WindowPreviewMath.mergeWindows(
+        pid: 6679,
+        appName: "Pages",
+        axWindows: [
+            .init(index: 0, title: "Budget", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isMinimized: true, isFocused: false, canClose: true, canMinimize: true),
+            .init(index: 1, title: "Budget – draft", frameQuartz: CGRect(x: 1000, y: 100, width: 900, height: 700), isMinimized: false, isFocused: false, canClose: true, canMinimize: true)
+        ],
+        cgWindows: [
+            .init(windowID: 7931, title: "Budget – draft – Edited", frameQuartz: CGRect(x: 100, y: 100, width: 900, height: 700), isOnScreen: false, layer: 0)
+        ],
+        screenFramesAppKit: screens,
+        primaryScreenHeight: primaryH,
+        axEnumerationComplete: true
+    )
+    expect(mixedMinimizedOffSpacePrefixVeto.descriptors.filter { $0.canClose && $0.windowID > 0 }.isEmpty,
+           "Non-minimized off-Space AX B ('Budget – draft') must veto minimized AX A ('Budget') from prefix-binding CG 7931")
+
+    // 7. Memory-safe blank vs real CGImage detection & timestamp-preserving last-known cache
+    func makeTestCGImage(r: UInt8, g: UInt8, b: UInt8, a: UInt8) -> CGImage {
+        let w = 32, h = 32
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        for i in stride(from: 0, to: bytes.count, by: 4) {
+            bytes[i] = r; bytes[i + 1] = g; bytes[i + 2] = b; bytes[i + 3] = a
+        }
+        return bytes.withUnsafeMutableBytes { rawBuf -> CGImage in
+            let ctx = CGContext(
+                data: rawBuf.baseAddress!,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            return ctx.makeImage()!
+        }
+    }
+    expect(!WindowPreviewMath.isUsefulThumbnailImage(makeTestCGImage(r: 0, g: 0, b: 0, a: 0)),
+           "Fully transparent captured frame must be rejected as blank")
+    expect(!WindowPreviewMath.isUsefulThumbnailImage(makeTestCGImage(r: 0, g: 0, b: 0, a: 255)),
+           "Solid pure-black dummy frame must be rejected as blank for minimized targets")
+    expect(WindowPreviewMath.isUsefulThumbnailImage(makeTestCGImage(r: 42, g: 48, b: 60, a: 255)),
+           "Real dark-mode UI frame must be accepted as a useful thumbnail")
+
+    let lkCache = WindowPreviewThumbnailCache(ttl: 1.5, lastKnownTTL: 300.0, maxEntries: 8)
+    let ep0 = lkCache.currentEpoch()
+    let dummyImg = NSImage(size: NSSize(width: 100, height: 60))
+    let liveKey = WindowPreviewThumbnailCache.cacheKey(windowID: 6001, frame: CGRect(x: 0, y: 0, width: 1100, height: 760))
+    let lkKey = WindowPreviewThumbnailCache.lastKnownKey(pid: 5555, windowID: 6001)
+    let otherPIDKey = WindowPreviewThumbnailCache.lastKnownKey(pid: 9999, windowID: 6001)
+    expect(lkCache.store(dummyImg, forKey: liveKey, lastKnownKey: lkKey, expectedEpoch: ep0, capturedAt: 1000.0, now: 1000.0),
+           "Cache store with matching epoch must succeed")
+    expect(lkCache.image(forKey: liveKey, now: 1005.0) == nil,
+           "Live 1.5s TTL entry must expire after 5s")
+    expect(lkCache.lastKnownEntry(forKey: lkKey, now: 1005.0)?.capturedAt == 1000.0,
+           "Minimized last-known volatile RAM entry must preserve its original capture timestamp")
+    // Re-storing an older snapshot on minimize must NOT rejuvenate its timestamp past lastKnownTTL!
+    expect(lkCache.store(dummyImg, forKey: liveKey, lastKnownKey: lkKey, expectedEpoch: ep0, capturedAt: 1000.0, now: 1200.0),
+           "Re-storing valid un-expired snapshot preserves original timestamp in lastKnownEntries")
+    expect(lkCache.image(forKey: liveKey, now: 1200.0) == nil,
+           "200s-old snapshot must NOT be promoted back into the 1.5s live cache")
+    expect(lkCache.lastKnownImage(forKey: lkKey, now: 1301.0) == nil,
+           "Re-stored snapshot must still expire strictly at original capturedAt + lastKnownTTL (1300s)")
+    expect(lkCache.lastKnownImage(forKey: otherPIDKey, now: 1005.0) == nil,
+           "Last-known key must be isolated per PID to prevent cross-app CGWindowID reuse leaks")
+    lkCache.clear()
+    expect(!lkCache.store(dummyImg, forKey: liveKey, lastKnownKey: lkKey, expectedEpoch: ep0, capturedAt: 1000.0, now: 1000.0),
+           "Stale epoch store after clear() must be rejected for both live and last-known caches")
+}
+
+func testV1130AppSpecificRightClickContextMenu() {
+    // 1. Display title cleaning (invisible bidi scalars, NBSP, whitespace) & path-aware truncation
+    expect(DockContextMenuMath.cleanDisplayTitle("\u{200E}Nuevo\u{00A0}chat\u{200F}  ") == "Nuevo chat",
+           "cleanDisplayTitle must strip invisible bidi marks and collapse NBSP/extra whitespace")
+    expect(DockContextMenuMath.matchKey("Ouvrir l’élément récent…") == "ouvrir l'élément récent...",
+           "matchKey must normalize smart apostrophes and ellipsis to ASCII")
+    let longPath = "~/Documents/Workspaces/EnterpriseClientName/Microservices/MultiScreenDock"
+    let truncPath = DockContextMenuMath.truncateRecentTitle(longPath, maxLength: 42)
+    expect(truncPath.count <= 42 && truncPath.hasPrefix("~/") && truncPath.hasSuffix("MultiScreenDock") && truncPath.contains("…"),
+           "Long filesystem paths in Open Recent must middle-truncate preserving root and folder name")
+    let longTitle = String(repeating: "A", count: 80)
+    expect(DockContextMenuMath.truncateEnd(longTitle, maxLength: 56).count == 56,
+           "Long window titles must end-truncate to exact maxLength")
+
+    // 2. Top-level File / Shell menu discovery across locales (and safe nil on apps without File/Shell)
+    expect(DockContextMenuMath.selectPrimaryFileMenuIndex(from: ["File", "Edit", "View", "Window"]) == 0,
+           "English File menu must match index 0")
+    expect(DockContextMenuMath.selectPrimaryFileMenuIndex(from: ["Archivo", "Edición", "Visualización"]) == 0,
+           "Spanish Archivo menu must match index 0")
+    expect(DockContextMenuMath.selectPrimaryFileMenuIndex(from: ["Fichier", "Édition"]) == 0,
+           "French Fichier menu must match index 0")
+    expect(DockContextMenuMath.selectPrimaryFileMenuIndex(from: ["Ablage", "Bearbeiten"]) == 0,
+           "German Ablage menu must match index 0")
+    expect(DockContextMenuMath.selectPrimaryFileMenuIndex(from: ["Datei", "Bearbeiten"]) == 0,
+           "German Electron Datei menu must match index 0")
+    expect(DockContextMenuMath.selectPrimaryFileMenuIndex(from: ["Dosya", "Düzenle", "Görünüm"]) == 0,
+           "Turkish Dosya menu must match index 0")
+    expect(DockContextMenuMath.selectPrimaryFileMenuIndex(from: ["ファイル", "編集"]) == 0,
+           "Japanese File menu must match index 0")
+    expect(DockContextMenuMath.selectPrimaryFileMenuIndex(from: ["文件", "编辑"]) == 0,
+           "Chinese File menu must match index 0")
+    expect(DockContextMenuMath.selectPrimaryFileMenuIndex(from: ["Shell", "Edit", "View", "Window"], bundleID: "com.apple.Terminal") == 0,
+           "Terminal Shell menu must match as fallback for terminal emulators")
+    expect(DockContextMenuMath.selectPrimaryFileMenuIndex(from: ["Apple", "Terminal", "Shell", "Edit"], bundleID: "com.apple.Terminal", appName: "Terminal") == 2,
+           "Terminal [Apple, Terminal, Shell, Edit] must skip app menu at idx 1 and pick Shell at idx 2 (Codex R2 P3-3)")
+    expect(DockContextMenuMath.selectPrimaryFileMenuIndex(from: ["Session", "Edit", "View"], bundleID: "com.example.NotATerminal") == nil,
+           "Non-terminal apps with a Session menu must NOT be misclassified as File menu (Codex P3-2)")
+    expect(!DockContextMenuMath.isTerminalEmulator(bundleID: "com.vendor.terminal.helper"),
+           "Unknown bundle IDs merely containing '.terminal' must not trigger Shell fallback (Codex R2 P3-3)")
+    expect(DockContextMenuMath.selectPrimaryFileMenuIndex(from: ["MyApp", "File", "Edit"], appName: "MyApp") == 1,
+           "2-prefix [App, File, Edit] hierarchy without Apple menu must still find File (Codex P3-2)")
+    expect(DockContextMenuMath.selectPrimaryFileMenuIndex(from: ["Apple", "MyApp", "File", "Edit"], appName: "MyApp") == 2,
+           "Standard [Apple, App, File, Edit] hierarchy must find File at index 2")
+    expect(DockContextMenuMath.selectPrimaryFileMenuIndex(from: ["Shell", "File", "Edit"], bundleID: "com.apple.Terminal") == 1,
+           "Standard File menu must take priority over Shell when both exist")
+    expect(DockContextMenuMath.selectPrimaryFileMenuIndex(from: ["Edit", "View", "Window", "Help"]) == nil,
+           "Apps without a File or Shell menu (e.g. Telegram/Tailscale) must return nil")
+
+    func rawItem(_ idx: Int, _ title: String, en: Bool = true, sep: Bool = false, sub: Bool = false, cmd: String = "", mod: Int? = 0) -> DockContextMenuRawMenuItem {
+        DockContextMenuRawMenuItem(index: idx, title: title, isEnabled: en, isSeparator: sep, hasSubmenu: sub, cmdChar: cmd, modifiersMask: mod)
+    }
+
+    // 3. VS Code File menu + Open Recent curation
+    let vscodeFile: [DockContextMenuRawMenuItem] = [
+        rawItem(0, "New Text File", cmd: "N", mod: 0),
+        rawItem(1, "New File…", cmd: "N", mod: 6),
+        rawItem(2, "New Window", cmd: "N", mod: 1),
+        rawItem(3, "", sep: true),
+        rawItem(4, "Open…", cmd: "O", mod: 0),
+        rawItem(5, "Open Folder…"),
+        rawItem(6, "Open Workspace from File…"),
+        rawItem(7, "Open Recent", sub: true),
+        rawItem(8, "", sep: true),
+        rawItem(9, "Save", cmd: "S", mod: 0),
+        rawItem(10, "Close Window", cmd: "W", mod: 1)
+    ]
+    let vscodeActions = DockContextMenuMath.curateCreationActions(vscodeFile)
+    expect(vscodeActions.map(\.displayTitle) == ["New Window", "New Text File", "New File…"],
+           "VS Code must prioritize New Window (⇧⌘N) above New Text File and omit Open/Save/Close")
+    expect(vscodeActions.first?.keyEquivalent == "n" && vscodeActions.first?.modifierMaskRawValue == NSEvent.ModifierFlags([.command, .shift]).rawValue,
+           "VS Code New Window must preserve ⇧⌘N shortcut flags")
+    expect(DockContextMenuMath.isOpenRecentSubmenu(vscodeFile[7]),
+           "VS Code Open Recent submenu must be detected")
+
+    let vscodeRecents: [DockContextMenuRawMenuItem] = [
+        rawItem(0, "Reopen Closed Editor", cmd: "T", mod: 1),
+        rawItem(1, "", sep: true),
+        rawItem(2, "~/Desktop/antigravity/MultiScreenDock"),
+        rawItem(3, "~/Projects/my-web-app"),
+        rawItem(4, "", sep: true),
+        rawItem(5, "More…", cmd: "R", mod: 4),
+        rawItem(6, "Clear Recently Opened")
+    ]
+    let curatedVSRecents = DockContextMenuMath.curateRecentItems(vscodeRecents)
+    expect(curatedVSRecents.filter { !$0.isSeparator }.map(\.displayTitle) == [
+        "Reopen Closed Editor",
+        "~/Desktop/antigravity/MultiScreenDock",
+        "~/Projects/my-web-app",
+        "More…"
+    ], "VS Code Open Recent must keep recent projects/More and strip Clear Recently Opened")
+    expect(curatedVSRecents.last?.isSeparator == false && curatedVSRecents.first?.isSeparator == false,
+           "Curated recent list must never start or end with a separator")
+
+    // 4. Google Chrome File menu (ES & EN)
+    let chromeFile: [DockContextMenuRawMenuItem] = [
+        rawItem(0, "Nueva pestaña", cmd: "T", mod: 0),
+        rawItem(1, "Nueva ventana", cmd: "N", mod: 0),
+        rawItem(2, "Nueva ventana de Incógnito", cmd: "N", mod: 1),
+        rawItem(3, "Volver a abrir pestaña cerrada", cmd: "T", mod: 1),
+        rawItem(4, "Abrir archivo…", cmd: "O", mod: 0),
+        rawItem(5, "Cerrar ventana", cmd: "W", mod: 0),
+        rawItem(6, "Guardar página como…", cmd: "S", mod: 0),
+        rawItem(7, "Compartir", sub: true),
+        rawItem(8, "Imprimir…", cmd: "P", mod: 0)
+    ]
+    let chromeActions = DockContextMenuMath.curateCreationActions(chromeFile)
+    expect(chromeActions.map(\.displayTitle) == ["Nueva ventana", "Nueva ventana de Incógnito", "Nueva pestaña"],
+           "Google Chrome must rank Nueva ventana > Nueva ventana de Incógnito > Nueva pestaña and reject Open/Close/Save/Print")
+
+    // 5. Sourcetree File menu + Open Recent (strips Clear Menu and trailing separator)
+    let sourcetreeFile: [DockContextMenuRawMenuItem] = [
+        rawItem(0, "New…", cmd: "N", mod: 0),
+        rawItem(1, "Open…", cmd: "O", mod: 0),
+        rawItem(2, "Open Recent", sub: true),
+        rawItem(3, "Close", cmd: "W", mod: 0)
+    ]
+    let stActions = DockContextMenuMath.curateCreationActions(sourcetreeFile)
+    expect(stActions.map(\.displayTitle) == ["New…"],
+           "Sourcetree must surface New… (⌘N) and reject Open…/Close")
+    let stRecents = DockContextMenuMath.curateRecentItems([
+        rawItem(0, "backend-api"),
+        rawItem(1, "ios-client"),
+        rawItem(2, "", sep: true),
+        rawItem(3, "Clear Menu")
+    ])
+    expect(stRecents.count == 2 && stRecents.map(\.displayTitle) == ["backend-api", "ios-client"],
+           "Sourcetree Open Recent must strip Clear Menu and drop the dangling separator before it")
+
+    // 6. Safari, Obsidian, WhatsApp, Preview & Activity Monitor edge cases
+    let safariActions = DockContextMenuMath.curateCreationActions([
+        rawItem(0, "Nueva ventana", cmd: "N", mod: 0),
+        rawItem(1, "Nueva ventana privada", cmd: "N", mod: 1),
+        rawItem(2, "Nueva pestaña", cmd: "T", mod: 0),
+        rawItem(3, "Nueva pestaña al final", cmd: "T", mod: 2),
+        rawItem(4, "Nuevo grupo de pestañas vacío", cmd: "N", mod: 4),
+        rawItem(5, "Añadir al Dock…")
+    ])
+    expect(safariActions.map(\.displayTitle) == ["Nueva ventana", "Nueva ventana privada", "Nueva pestaña"],
+           "Safari must keep core 3 actions and reject 'al final', 'grupo de pestañas', and 'Añadir al Dock'")
+
+    let obsidianActions = DockContextMenuMath.curateCreationActions([
+        rawItem(0, "Crear nota", cmd: "N", mod: 0),
+        rawItem(1, "Nueva nota a la derecha", cmd: "N", mod: 1),
+        rawItem(2, "Nueva pestaña", cmd: "T", mod: 0),
+        rawItem(3, "Nueva ventana", cmd: "", mod: 0),
+        rawItem(4, "Open Vault…"),
+        rawItem(5, "Open Recent", sub: true)
+    ])
+    expect(obsidianActions.map(\.displayTitle) == ["Nueva ventana", "Crear nota", "Nueva pestaña"],
+           "Obsidian must prioritize Nueva ventana (even without shortcut) and reject 'a la derecha' / Open Vault")
+
+    let whatsappActions = DockContextMenuMath.curateCreationActions([
+        rawItem(0, "\u{200E}Nuevo chat"),
+        rawItem(1, "\u{200E}Nuevo grupo"),
+        rawItem(2, "\u{200E}Nueva llamada grupal"),
+        rawItem(3, "\u{200E}Bloquear aplicación")
+    ])
+    expect(whatsappActions.map(\.displayTitle) == ["Nuevo chat"],
+           "WhatsApp must strip U+200E, keep Nuevo chat, and reject group/call/lock items")
+
+    let previewActions = DockContextMenuMath.curateCreationActions([
+        rawItem(0, "Nuevo a partir del portapapeles", cmd: "N", mod: 0),
+        rawItem(1, "Abrir…", cmd: "O", mod: 0),
+        rawItem(2, "Abrir recientes", sub: true)
+    ])
+    expect(previewActions.isEmpty,
+           "Preview's 'from clipboard' and 'Open…' must not be surfaced as New Window actions")
+
+    let activityMonitorActions = DockContextMenuMath.curateCreationActions([
+        rawItem(0, "Cerrar"),
+        rawItem(1, "Cerrar todo"),
+        rawItem(2, "Ajustar página…"),
+        rawItem(3, "Imprimir…")
+    ])
+    expect(activityMonitorActions.isEmpty,
+           "Activity Monitor must produce zero creation actions")
+
+    // 7. Empty / disabled-only Open Recent & max-cap separator hygiene
+    let disabledOnlyRecents = DockContextMenuMath.curateRecentItems([
+        rawItem(0, "No Recent Documents", en: false),
+        rawItem(1, "", sep: true),
+        rawItem(2, "Clear Menu", en: true)
+    ])
+    expect(disabledOnlyRecents.isEmpty,
+           "Open Recent containing only disabled placeholders and Clear Menu must curate to empty")
+
+    var manyRecents: [DockContextMenuRawMenuItem] = []
+    for i in 0..<20 {
+        if i == 12 {
+            manyRecents.append(rawItem(i, "", sep: true))
+        } else {
+            manyRecents.append(rawItem(i, "Project \(i)"))
+        }
+    }
+    let cappedRecents = DockContextMenuMath.curateRecentItems(manyRecents, maxItems: 12)
+    expect(cappedRecents.filter { !$0.isSeparator }.count == 12 && cappedRecents.last?.isSeparator == false,
+           "Capped recent list must contain exactly 12 actionable items with zero trailing separator")
+
+    // 8. Multilingual (TR, DE, FR, IT, PT-BR, JA, ZH-Hans, ZH-Hant) + Codex P2-5 real-world AppKit/Safari/Chrome regressions
+    let trActions = DockContextMenuMath.curateCreationActions([
+        rawItem(0, "Yeni Pencere", cmd: "N", mod: 0),
+        rawItem(1, "Yeni Gizli Pencere", cmd: "N", mod: 1)
+    ])
+    expect(trActions.map(\.displayTitle) == ["Yeni Pencere", "Yeni Gizli Pencere"],
+           "Turkish New Window / New Private Window must be recognized and ranked")
+    expect(DockContextMenuMath.isOpenRecentSubmenu(rawItem(0, "Son Kullanılanlar", sub: true)),
+           "Turkish Open Recent submenu must be detected")
+    expect(DockContextMenuMath.isOpenRecentSubmenu(rawItem(0, "Son Kullanılanı Aç", sub: true)),
+           "Turkish AppKit real 'Son Kullanılanı Aç' must be detected (Codex R2 P1-1)")
+    expect(DockContextMenuMath.isClearRecentAction("Menüyü Temizle"),
+           "Turkish Menüyü Temizle must be stripped")
+    expect(DockContextMenuMath.isClearRecentAction("Menüyü Boşalt"),
+           "Turkish AppKit Menüyü Boşalt must be stripped (Codex P2-5)")
+    expect(DockContextMenuMath.isClearRecentAction("清除選單"),
+           "Traditional Chinese AppKit 清除選單 must be stripped (Codex P2-5)")
+    // Codex R2 P2-5, R3 P2-1/P3-4 & R4 P2-3/P3-2: Audacity/HandBrake localized clear items + strict path/extension safety
+    for clearCmd in [
+        "Limpiar archivos recientes", "&Limpiar archivos recientes", "Limpiar ar&chivos recientes",
+        "Effacer les fichiers récents", "&Effacer les fichiers récents", "Effa&cer les fichiers récents",
+        "Cancella i file recenti", "&Cancella i file recenti",
+        "Limpar arquivos recentes", "&Limpar arquivos recentes", "Limpar arquivos re&centes",
+        "最近使ったファイルを消去(&C)", "最近使ったファイルを消去",
+        "メニューをクリア", "Clear Recent Files/Folders",
+        "Clear Recents", "Remove All", "Borrar historial"
+    ] {
+        expect(DockContextMenuMath.isClearRecentAction(clearCmd),
+               "History-clearing action '\(clearCmd)' must be stripped (Codex R4 P2-3/P3-2)")
+    }
+    expect(!DockContextMenuMath.isOpenRecentSubmenu(rawItem(0, "Clear Recent Files", sub: true)),
+           "Destructive submenu 'Clear Recent Files' must NOT be recognized as Open Recent (Codex R3 P2-1)")
+    expect(!DockContextMenuMath.isOpenRecentSubmenu(rawItem(0, "Clear Recent Files/Folders", sub: true)),
+           "Destructive submenu 'Clear Recent Files/Folders' must NOT be recognized as Open Recent (Codex R4 P3-2)")
+    for safeRecent in [
+        "~/Projects/clear-logs", "clear-report.pdf", "~/Clear History.md", "Clear History.pdf",
+        "Clear History.mp3", "Clear History.code-workspace", "~/Projects/Remove All"
+    ] {
+        expect(!DockContextMenuMath.isClearRecentAction(safeRecent),
+               "Real recent path/document '\(safeRecent)' must NOT be falsely stripped (Codex R4 P3-2)")
+    }
+    expect(DockContextMenuMath.isOpenRecentSubmenu(rawItem(0, "Ouvrir les fichiers récents", sub: true)),
+           "Audacity FR 'Ouvrir les fichiers récents' must be detected")
+    expect(DockContextMenuMath.isOpenRecentSubmenu(rawItem(0, "Ouvrir un flux récent", sub: true)),
+           "VLC FR 'Ouvrir un flux récent' must be detected (Codex R5 P3-4)")
+    expect(DockContextMenuMath.isOpenRecentSubmenu(rawItem(0, "Abrir Arquivo Recente", sub: true)),
+           "VLC PT-BR 'Abrir Arquivo Recente' must be detected (Codex R5 P3-4)")
+    expect(DockContextMenuMath.isOpenRecentSubmenu(rawItem(0, "Abrir Recente", sub: true)),
+           "Portuguese AppKit singular Abrir Recente must be detected (Codex P2-5)")
+    expect(DockContextMenuMath.isOpenRecentSubmenu(rawItem(0, "Ouvrir l’élément récent", sub: true)),
+           "French Open Recent with curly apostrophe must be detected")
+    expect(DockContextMenuMath.isOpenRecentSubmenu(rawItem(0, "Benutzte Dokumente", sub: true)),
+           "German Open Recent must be detected")
+    expect(DockContextMenuMath.isOpenRecentSubmenu(rawItem(0, "最近使った項目", sub: true)),
+           "Japanese Open Recent must be detected")
+    expect(DockContextMenuMath.isOpenRecentSubmenu(rawItem(0, "打开最近使用的文件", sub: true)),
+           "Chinese Open Recent must be detected")
+    expect(DockContextMenuMath.creationActionPriority(for: rawItem(0, "新規ウインドウ")) == 1,
+           "Japanese New Window must rank Priority 1")
+    expect(DockContextMenuMath.creationActionPriority(for: rawItem(0, "新建无痕式窗口")) == 2,
+           "Chinese New Incognito Window must rank Priority 2")
+
+    // Codex P2-5 & R2 P3-2: Real localized Chrome ZH-Hans/ZH-Hant/JA/PT-BR/DE, Safari PT-BR/FR/IT
+    let chromeZH = DockContextMenuMath.curateCreationActions([
+        rawItem(0, "新标签页", cmd: "T", mod: 0),
+        rawItem(1, "打开新的窗口", cmd: "N", mod: 0),
+        rawItem(2, "打开新的无痕式窗口", cmd: "N", mod: 1),
+        rawItem(3, "打开文件…", cmd: "O", mod: 0)
+    ])
+    expect(chromeZH.map(\.displayTitle) == ["打开新的窗口", "打开新的无痕式窗口", "新标签页"],
+           "Simplified Chinese Chrome must accept 打开新的窗口/无痕/新标签页 while rejecting 打开文件… (Codex R2 P3-2)")
+    expect(DockContextMenuMath.creationActionPriority(for: rawItem(0, "新しいタブ", cmd: "T", mod: 0)) == 3,
+           "Japanese Chrome 新しいタブ must be accepted (Codex R2 P3-2)")
+    expect(DockContextMenuMath.creationActionPriority(for: rawItem(0, "新しいタブ(\u{FF06}C)", cmd: "T", mod: 0)) == 3,
+           "Fullwidth ampersand CJK mnemonic 新しいタブ(＆C) must be stripped and accepted (Codex R4 P3-1)")
+    expect(DockContextMenuMath.creationActionPriority(for: rawItem(0, "Nova guia", cmd: "T", mod: 0)) == 3,
+           "Brazilian Portuguese Chrome Nova guia must be accepted (Codex R2 P3-2)")
+    expect(DockContextMenuMath.creationActionPriority(for: rawItem(0, "Neues Inkognitofenster", cmd: "N", mod: 1)) == 2,
+           "German Chrome Neues Inkognitofenster must rank Priority 2 (Codex R2 P3-2)")
+    expect(DockContextMenuMath.creationActionPriority(for: rawItem(0, "開新視窗", cmd: "N", mod: 0)) == 1,
+           "Traditional Chinese Chrome 開新視窗 must rank Priority 1 (Codex R2 P3-2)")
+    expect(DockContextMenuMath.creationActionPriority(for: rawItem(0, "Nova Janela de Navegação Privada", cmd: "N", mod: 1)) == 2,
+           "Brazilian Portuguese Safari Private Window must NOT be vetoed by Turkish 'aç' substring (Codex P2-5)")
+    expect(DockContextMenuMath.creationActionPriority(for: rawItem(0, "Nouvel onglet", cmd: "T", mod: 0)) == 3,
+           "French Safari/Chrome Nouvel onglet must be accepted (Codex P2-5)")
+    expect(DockContextMenuMath.creationActionPriority(for: rawItem(0, "Nuovo pannello", cmd: "T", mod: 0)) == 3,
+           "Italian Safari Nuovo pannello must be accepted (Codex P2-5)")
+    // Codex R3 P3-5: PT-PT Novo separador, PT-BR Nova janela anônima, TR Yeni Özel Pencere
+    expect(DockContextMenuMath.creationActionPriority(for: rawItem(0, "Novo separador", cmd: "T", mod: 0)) == 3,
+           "PT-PT Novo separador must be accepted (Codex R3 P3-5)")
+    expect(DockContextMenuMath.creationActionPriority(for: rawItem(0, "Nova janela anônima", cmd: "N", mod: 1)) == 2,
+           "PT-BR Nova janela anônima must rank Priority 2 (Codex R3 P3-5)")
+    expect(DockContextMenuMath.creationActionPriority(for: rawItem(0, "Yeni Özel Pencere", cmd: "N", mod: 1)) == 2,
+           "TR Yeni Özel Pencere must rank Priority 2 (Codex R3 P3-5)")
+
+    // Codex P2-5 & R3 P2-2: Synthetic destructive / conjugated / parenthetical / dash-annotated titles MUST be rejected!
+    for dangerousTitle in [
+        "New Private Key",
+        "New File and Erase All Data",
+        "New Document and Remove All",
+        "New File (Deletes Original)",
+        "New Document (Erases All Data)",
+        "New Window – Deletes History",
+        "New File — Overwrites Existing File",
+        "New Document With Very Long Unsuspicious Title Prefix (Erases All Data)"
+    ] {
+        expect(DockContextMenuMath.creationActionPriority(for: rawItem(0, dangerousTitle)) == nil,
+               "Dangerous creation title '\(dangerousTitle)' must be rejected before truncation (Codex R3 P2-2)")
+    }
+
+    // Codex R3 P3-1 & R4 P3-3: DockItem equality MUST independently distinguish runningAppPID AND runningAppLaunchDate
+    let dummyAppIcon = NSImage(size: NSSize(width: 16, height: 16))
+    let dummyURL = URL(fileURLWithPath: "/Applications/Test.app")
+    let t1 = Date(timeIntervalSince1970: 1000)
+    let t2 = Date(timeIntervalSince1970: 2000)
+    let dItemBase = DockItem(id: "pinned-test", label: "Test", kind: .application(bundleID: "com.test", url: dummyURL), icon: dummyAppIcon, isRunning: true, isFrontmost: false, runningAppPID: 1001, runningAppLaunchDate: t1)
+    let dItemDiffPID = DockItem(id: "pinned-test", label: "Test", kind: .application(bundleID: "com.test", url: dummyURL), icon: dummyAppIcon, isRunning: true, isFrontmost: false, runningAppPID: 1002, runningAppLaunchDate: t1)
+    let dItemDiffDate = DockItem(id: "pinned-test", label: "Test", kind: .application(bundleID: "com.test", url: dummyURL), icon: dummyAppIcon, isRunning: true, isFrontmost: false, runningAppPID: 1001, runningAppLaunchDate: t2)
+    expect(dItemBase != dItemDiffPID,
+           "DockItem equality must detect runningAppPID-only changes (Codex R4 P3-3)")
+    expect(dItemBase != dItemDiffDate,
+           "DockItem equality must detect runningAppLaunchDate-only changes (Codex R4 P3-3)")
+
+    // Codex R5 P2-1 / P3-1 / P3-2: Tri-state RunningApp InstanceResolution regression matrix
+    let pApp = "/Applications/Editor.app"
+    let pAppCopy = "/Applications/EditorBeta.app"
+    let snapA = DockModelReader.IdentitySnapshot(pid: 20, bundleID: "com.ed", normalizedPath: pApp, launchDate: t1, isLive: true)
+    let snapB = DockModelReader.IdentitySnapshot(pid: 21, bundleID: "com.ed", normalizedPath: pApp, launchDate: t2, isLive: true)
+    let snapBDiffPath = DockModelReader.IdentitySnapshot(pid: 21, bundleID: "com.ed", normalizedPath: pAppCopy, launchDate: t2, isLive: true)
+    expect(DockModelReader.classifyInstanceResolution(targetPID: 21, targetBundleID: "com.ed", targetNormalizedPath: pApp, targetLaunchDate: t2, candidates: [snapA, snapB]) == .ambiguous,
+           "Two live instances at identical bundle path must classify as .ambiguous")
+    expect(DockModelReader.classifyInstanceResolution(targetPID: 21, targetBundleID: "com.ed", targetNormalizedPath: pApp, targetLaunchDate: t2, candidates: [snapA]) == .unavailable,
+           "Target B terminating mid-count leaving only A must classify as .unavailable (never .unique!) (Codex R5 P2-1)")
+    expect(DockModelReader.classifyInstanceResolution(targetPID: 21, targetBundleID: "com.ed", targetNormalizedPath: pApp, targetLaunchDate: t2, candidates: []) == .unavailable,
+           "Single instance B terminating mid-count must classify as .unavailable (Codex R5 P2-1)")
+    expect(DockModelReader.classifyInstanceResolution(targetPID: 21, targetBundleID: "com.ed", targetNormalizedPath: pApp, targetLaunchDate: t1, candidates: [snapB]) == .unavailable,
+           "Recycled PID with different launchDate must classify as .unavailable")
+    expect(DockModelReader.classifyInstanceResolution(targetPID: 21, targetBundleID: "com.ed", targetNormalizedPath: pApp, targetLaunchDate: nil, candidates: [snapB]) == .unavailable,
+           "Missing expected launchDate must NOT wildcard-match a non-nil live launchDate (Codex R5 P3-1)")
+    expect(DockModelReader.classifyInstanceResolution(targetPID: 21, targetBundleID: "com.ed", targetNormalizedPath: pAppCopy, targetLaunchDate: t2, candidates: [snapA, snapBDiffPath]) == .unique,
+           "Two live copies at distinct paths with same bundleID must classify as .unique for LaunchServices reopen (Codex R5 P3-2)")
+
+    // 11. Edge-aware popup anchor positioning across Bottom, Left, and Right Docks (Codex P3-1)
+    let visFrame = NSRect(x: 0, y: 0, width: 1440, height: 900)
+    let menuSz = NSSize(width: 240, height: 320)
+    let bottomAnchor = DockContextMenuMath.computePopupTopLeftInScreen(
+        tileScreenRect: NSRect(x: 680, y: 12, width: 48, height: 48),
+        barScreenRect: NSRect(x: 400, y: 6, width: 640, height: 60),
+        menuSize: menuSz,
+        edge: .bottom,
+        visibleFrame: visFrame
+    )
+    expect(bottomAnchor.y - menuSz.height >= 66 && bottomAnchor.y <= visFrame.maxY - 6,
+           "Bottom Dock menu anchor must sit cleanly above the Dock bar without overlapping the tile")
+    let leftAnchor = DockContextMenuMath.computePopupTopLeftInScreen(
+        tileScreenRect: NSRect(x: 10, y: 420, width: 48, height: 48),
+        barScreenRect: NSRect(x: 4, y: 200, width: 60, height: 500),
+        menuSize: menuSz,
+        edge: .left,
+        visibleFrame: visFrame
+    )
+    expect(leftAnchor.x >= 68 && leftAnchor.x + menuSz.width <= visFrame.maxX - 6,
+           "Left Dock menu anchor must open to the right of the Dock bar without overlapping the icon")
+    let rightAnchor = DockContextMenuMath.computePopupTopLeftInScreen(
+        tileScreenRect: NSRect(x: 1382, y: 420, width: 48, height: 48),
+        barScreenRect: NSRect(x: 1376, y: 200, width: 60, height: 500),
+        menuSize: menuSz,
+        edge: .right,
+        visibleFrame: visFrame
+    )
+    expect(rightAnchor.x + menuSz.width <= 1372 && rightAnchor.x >= visFrame.minX + 6,
+           "Right Dock menu anchor must open to the left of the Dock bar without clipping off-screen")
+
+    // Codex R2 P3-4: Tight screen (800x480) menu taller than visibleFrame must NEVER push topY above visibleFrame.maxY,
+    // and RTL must anchor the top-right corner cleanly.
+    let tinyFrame = NSRect(x: 0, y: 0, width: 800, height: 480)
+    let tallMenuAnchor = DockContextMenuMath.computePopupTopLeftInScreen(
+        tileScreenRect: NSRect(x: 380, y: 12, width: 48, height: 48),
+        barScreenRect: NSRect(x: 200, y: 6, width: 400, height: 60),
+        menuSize: NSSize(width: 240, height: 520),
+        edge: .bottom,
+        visibleFrame: tinyFrame
+    )
+    expect(tallMenuAnchor.y <= tinyFrame.maxY - 6,
+           "Tall menu on short display must keep top edge strictly inside visibleFrame (Codex R2 P3-4)")
+    let rtlLeftAnchor = DockContextMenuMath.computePopupTopLeftInScreen(
+        tileScreenRect: NSRect(x: 10, y: 420, width: 48, height: 48),
+        barScreenRect: NSRect(x: 4, y: 200, width: 60, height: 500),
+        menuSize: menuSz,
+        edge: .left,
+        visibleFrame: visFrame,
+        isRTL: true
+    )
+    expect(rtlLeftAnchor.x == leftAnchor.x + menuSz.width && rtlLeftAnchor.x <= visFrame.maxX - 6,
+           "RTL layout must return the top-right anchor corner spanning the exact cleared menu rect (Codex R2 P3-4)")
+
+    // Codex R2 P3-1: Strict CFBoolean decoding must reject non-boolean NSNumber(2)
+    #if !APP_STORE
+    expect(DockContextMenuIntrospector.decodeStrictCFBoolean(kCFBooleanTrue) == true,
+           "CFBoolean true must decode to true")
+    expect(DockContextMenuIntrospector.decodeStrictCFBoolean(kCFBooleanFalse) == false,
+           "CFBoolean false must decode to false")
+    expect(DockContextMenuIntrospector.decodeStrictCFBoolean(NSNumber(value: 2)) == nil,
+           "Non-boolean NSNumber(2) must fail closed as nil (Codex R2 P3-1)")
+    expect(!DockContextMenuIntrospector.hasUsableBudget(remainingSeconds: 0.001) && !DockContextMenuIntrospector.hasUsableBudget(remainingSeconds: 0.004) && DockContextMenuIntrospector.hasUsableBudget(remainingSeconds: 0.005),
+           "prepareIPC budget threshold must abort cleanly below 5 ms (Codex R4 P3-3)")
+    #endif
+
+    // 9. Window curation ordering (focused -> visible -> minimized), empty fallback, and max cap
+    let curatedWins = DockContextMenuMath.curateWindows([
+        .init(index: 0, title: "Min A", isMinimized: true, isFocused: false),
+        .init(index: 1, title: "Visible B", isMinimized: false, isFocused: false),
+        .init(index: 2, title: "", isMinimized: false, isFocused: true),
+        .init(index: 3, title: "Visible C", isMinimized: false, isFocused: false),
+        .init(index: 4, title: "Min D", isMinimized: true, isFocused: false)
+    ], appName: "Sourcetree")
+    expect(curatedWins.map(\.displayTitle) == ["Sourcetree", "Visible B", "Visible C", "Min A", "Min D"],
+           "curateWindows must order focused -> visible (AX order) -> minimized (AX order) and fall back empty title to appName")
+    expect(curatedWins.first?.isFocused == true && curatedWins.last?.isMinimized == true,
+           "curateWindows must preserve focused and minimized flags accurately")
+
+    // 10. Shortcut parser safety
+    let noCmdOnly = DockContextMenuMath.keyEquivalentSpec(cmdChar: "N", modifiersMask: 0x08)
+    expect(noCmdOnly.keyEquivalent.isEmpty && noCmdOnly.modifierMaskRawValue == 0,
+           "NoCommand bit (0x08) without other modifiers must return empty keyEquivalent")
+    let ctrlOptCmd = DockContextMenuMath.keyEquivalentSpec(cmdChar: "T", modifiersMask: 0x06)
+    expect(ctrlOptCmd.keyEquivalent == "t" && ctrlOptCmd.modifierMaskRawValue == NSEvent.ModifierFlags([.command, .option, .control]).rawValue,
+           "Control+Option+Command shortcut must decode cleanly")
+    let badChar = DockContextMenuMath.keyEquivalentSpec(cmdChar: "AB", modifiersMask: 0)
+    expect(badChar.keyEquivalent.isEmpty,
+           "Multi-character cmdChar must be rejected cleanly")
+}
+
+// MARK: - 33. v1.14.0 Opening Bounce Animation & Appearance Setting (Issue #16)
+
+@MainActor
+func testV1140OpeningBounceAnimationAndSettings() {
+    // 1. Axis, sign, amplitude scaling/clamping, and Reduce Motion / disabled overrides
+    let bottom36 = DockLaunchBounceMath.bounceSpec(edge: .bottom, iconSize: 36, isEnabled: true, reduceMotion: false)
+    expect(bottom36 != nil && bottom36?.keyPath == "transform.translation.y" && bottom36?.amplitude == 16.0 && bottom36?.signedPeak == 16.0,
+           "Bottom 36 pt Dock must bounce upward (+16 pt) along transform.translation.y")
+
+    let left48 = DockLaunchBounceMath.bounceSpec(edge: .left, iconSize: 48, isEnabled: true, reduceMotion: false)
+    expect(left48 != nil && left48?.keyPath == "transform.translation.x" && left48?.amplitude == 21.0 && left48?.signedPeak == 21.0,
+           "Left 48 pt Dock must bounce inward (+21 pt) along transform.translation.x")
+
+    let right64 = DockLaunchBounceMath.bounceSpec(edge: .right, iconSize: 64, isEnabled: true, reduceMotion: false)
+    expect(right64 != nil && right64?.keyPath == "transform.translation.x" && right64?.amplitude == 24.0 && right64?.signedPeak == -24.0,
+           "Right 64 pt Dock must clamp amplitude at 24 pt and bounce inward (-24 pt)")
+
+    let small20 = DockLaunchBounceMath.bounceSpec(edge: .bottom, iconSize: 20, isEnabled: true, reduceMotion: false)
+    expect(small20?.amplitude == 14.0,
+           "Small 20 pt Dock must clamp bounce amplitude to minimum 14 pt")
+
+    expect(DockLaunchBounceMath.bounceSpec(edge: .bottom, iconSize: 36, isEnabled: false, reduceMotion: false) == nil,
+           "Disabled animateOpeningApplications must yield nil BounceSpec")
+    expect(DockLaunchBounceMath.bounceSpec(edge: .bottom, iconSize: 36, isEnabled: true, reduceMotion: true) == nil,
+           "macOS Reduce Motion must disable launch bounce")
+    expect(DockLaunchBounceMath.bounceSpec(edge: .bottom, iconSize: 0, isEnabled: true, reduceMotion: false) == nil,
+           "Non-positive icon size must yield nil BounceSpec")
+
+    // 2. Keyframe geometry invariants & multi-monitor phase sync (Codex P3-02)
+    if let spec = bottom36 {
+        expect(spec.values.first == 0.0 && spec.values.last == 0.0,
+               "Bounce keyframes must begin and end at rest 0.0")
+        expect(spec.values.allSatisfy { $0 >= 0.0 },
+               "Bottom bounce values must never undershoot below 0.0")
+        expect(spec.keyTimes.first == 0.0 && spec.keyTimes.last == 1.0 && spec.keyTimes.count == spec.values.count,
+               "Bounce keyTimes must match values count and span [0.0, 1.0]")
+        let isStrictlyIncreasing = zip(spec.keyTimes, spec.keyTimes.dropFirst()).allSatisfy { $0 < $1 }
+        expect(isStrictlyIncreasing,
+               "Bounce keyTimes must be strictly increasing")
+        let kf = DockLaunchBounceMath.makeKeyframeAnimation(spec: spec, startedAtMonotonic: 100.0, now: 100.286)
+        expect(kf.keyPath == "transform.translation.y"
+               && kf.calculationMode == .linear
+               && (kf.timingFunctions?.count == spec.values.count - 1)
+               && abs(kf.timeOffset - 0.286) < 0.001
+               && kf.isRemovedOnCompletion
+               && kf.fillMode == .removed,
+               "CAKeyframeAnimation must use linear mode, Bezier timing functions, synchronized timeOffset, and non-sticky removal")
+    }
+    expect(abs(DockLaunchBounceMath.phaseTimeOffset(startedAtMonotonic: 10.0, now: 10.0 + 0.84 * 2.0 + 0.30, cycleDuration: 0.84) - 0.30) < 0.001,
+           "phaseTimeOffset must wrap cleanly modulo cycleDuration for displays revealed mid-launch (Codex P3-02)")
+    expect(DockLaunchBounceMath.phaseTimeOffset(startedAtMonotonic: 10.0, now: 9.5, cycleDuration: 0.84) == 0,
+           "phaseTimeOffset must clamp non-positive elapsed time to 0")
+    if let rSpec = right64 {
+        expect(rSpec.values.allSatisfy { $0 <= 0.0 },
+               "Right-edge bounce values must stay <= 0.0 (never clip into right screen edge)")
+    }
+    let settle = DockLaunchBounceMath.makeSettleAnimation(keyPath: "transform.translation.y", fromOffset: 12.0)
+    expect(settle.keyPath == "transform.translation.y" && settle.isRemovedOnCompletion && settle.fillMode == .removed,
+           "Settle animation must animate cleanly back to 0.0 and remove on completion")
+
+    // 3. Eligibility rules (shouldStartLaunchBounce & shouldRunTapClickBounce)
+    let safariKind: DockItemKind = .application(bundleID: "com.apple.Safari", url: URL(fileURLWithPath: "/Applications/Safari.app"))
+    let folderKind: DockItemKind = .directoryOrFile(url: URL(fileURLWithPath: "/Users/test/Downloads"), isDirectory: true, stackConfig: nil)
+    expect(DockLaunchBounceMath.shouldStartLaunchBounce(kind: safariKind, isAlreadyRunning: false, modifiers: [], isEnabled: true, reduceMotion: false),
+           "Clicking a non-running app with setting enabled must start launch bounce")
+    expect(DockLaunchBounceMath.shouldStartLaunchBounce(kind: safariKind, isAlreadyRunning: false, modifiers: [.option], isEnabled: true, reduceMotion: false),
+           "Option-clicking a non-running app still launches it and must start launch bounce")
+    expect(!DockLaunchBounceMath.shouldStartLaunchBounce(kind: safariKind, isAlreadyRunning: false, modifiers: [.command], isEnabled: true, reduceMotion: false),
+           "Command-clicking a non-running app (Reveal in Finder) must NOT start launch bounce")
+    expect(!DockLaunchBounceMath.shouldStartLaunchBounce(kind: safariKind, isAlreadyRunning: false, modifiers: [.control], isEnabled: true, reduceMotion: false),
+           "Control-clicking a non-running app must NOT start launch bounce")
+    expect(!DockLaunchBounceMath.shouldStartLaunchBounce(kind: safariKind, isAlreadyRunning: true, modifiers: [], isEnabled: true, reduceMotion: false),
+           "Clicking an already-running app must NOT start multi-hop launch bounce")
+    expect(!DockLaunchBounceMath.shouldStartLaunchBounce(kind: .finder, isAlreadyRunning: false, modifiers: [], isEnabled: true, reduceMotion: false),
+           "Finder tile must not trigger multi-hop launch bounce")
+    expect(!DockLaunchBounceMath.shouldStartLaunchBounce(kind: folderKind, isAlreadyRunning: false, modifiers: [], isEnabled: true, reduceMotion: false),
+           "Folder stack tile must not trigger launch bounce")
+    expect(!DockLaunchBounceMath.shouldStartLaunchBounce(kind: .trash(isFull: true), isAlreadyRunning: false, modifiers: [], isEnabled: true, reduceMotion: false),
+           "Trash tile must not trigger launch bounce")
+    expect(!DockLaunchBounceMath.shouldStartLaunchBounce(kind: safariKind, isAlreadyRunning: false, modifiers: [], isEnabled: false, reduceMotion: false),
+           "Setting disabled must suppress launch bounce")
+    expect(!DockLaunchBounceMath.shouldStartLaunchBounce(kind: safariKind, isAlreadyRunning: false, modifiers: [], isEnabled: true, reduceMotion: true),
+           "Reduce Motion must suppress launch bounce")
+
+    expect(!DockLaunchBounceMath.shouldRunTapClickBounce(willStartLaunchBounce: true, isNonRunningAppLaunch: true, isAnimateOpeningEnabled: true, reduceMotion: false),
+           "Tap clickBounce must be suppressed when launchBounce starts so animations never collide")
+    expect(!DockLaunchBounceMath.shouldRunTapClickBounce(willStartLaunchBounce: false, isNonRunningAppLaunch: true, isAnimateOpeningEnabled: false, reduceMotion: false),
+           "Disabled opening animation must keep non-running app launch clicks completely still")
+    expect(!DockLaunchBounceMath.shouldRunTapClickBounce(willStartLaunchBounce: false, isNonRunningAppLaunch: false, isAnimateOpeningEnabled: true, reduceMotion: true),
+           "Reduce Motion must suppress tap clickBounce too")
+    expect(DockLaunchBounceMath.shouldRunTapClickBounce(willStartLaunchBounce: false, isNonRunningAppLaunch: false, isAnimateOpeningEnabled: false, reduceMotion: false),
+           "Already-running apps / folders / Trash keep crisp tap feedback when Reduce Motion is off")
+
+    // 4. Headroom math, settle preservation during 40 ms refreshAll (Codex P2-01), full icon+badge bounds sweep (all 3 edges, step 1 pt), & drag freeze (Codex P1-01)
+    expect(DockLaunchBounceMath.canMutatePanelGeometry(isDragDestinationActive: false, isFolderStackDraggingFile: false),
+           "Panel geometry mutation allowed when no drag session is active")
+    expect(!DockLaunchBounceMath.canMutatePanelGeometry(isDragDestinationActive: true, isFolderStackDraggingFile: false),
+           "Panel geometry & bounce layers must stay frozen during Finder CoreDrag (Codex P1-01)")
+    expect(!DockLaunchBounceMath.canMutatePanelGeometry(isDragDestinationActive: false, isFolderStackDraggingFile: true),
+           "Panel geometry & bounce layers must stay frozen during FolderStack outgoing drag (Codex P1-01)")
+    let dragPanelRect = NSRect(x: 500, y: 0, width: 300, height: 60)
+    expect(DockLaunchBounceMath.shouldKeepDragFreezeAlive(pressedMouseButtons: 1, pointerInScreen: NSPoint(x: 650, y: 30), panelFrame: dragPanelRect),
+           "Holding mouse button while slowly crossing separator must keep CoreDrag freeze alive (Codex P1-01)")
+    expect(!DockLaunchBounceMath.shouldKeepDragFreezeAlive(pressedMouseButtons: 0, pointerInScreen: NSPoint(x: 650, y: 30), panelFrame: dragPanelRect),
+           "Releasing mouse button must end CoreDrag freeze promptly")
+    expect(!DockLaunchBounceMath.shouldKeepDragFreezeAlive(pressedMouseButtons: 1, pointerInScreen: NSPoint(x: 650, y: 200), panelFrame: dragPanelRect),
+           "Dragging far outside Dock neighborhood must release CoreDrag freeze")
+
+    // Live DockBarPanel structural freeze test during CoreDrag: opening an extra app mid-drag must NOT mutate
+    // currentItems, currentBarSize, or window frame until endDragDestinationAndResync() runs (Codex P1-01).
+    if let testScreen = NSScreen.main ?? NSScreen.screens.first {
+        let dragPanel = DockBarPanel(screen: testScreen)
+        defer { dragPanel.tearDown(); dragPanel.close() }
+        let testIcon = NSImage(size: NSSize(width: 32, height: 32))
+        let baseItems: [DockItem] = [
+            DockItem(id: "finder", label: "Finder", kind: .finder, icon: testIcon, isRunning: true, isFrontmost: false),
+            DockItem(id: "pinned-safari-0", label: "Safari", kind: .application(bundleID: "com.apple.Safari", url: URL(fileURLWithPath: "/Applications/Safari.app")), icon: testIcon, isRunning: false, isFrontmost: false),
+            DockItem(id: "sep-others", label: "", kind: .separator, icon: NSImage(), isRunning: false, isFrontmost: false),
+            DockItem(id: "other-downloads", label: "Downloads", kind: .directoryOrFile(url: URL(fileURLWithPath: "/tmp"), isDirectory: true), icon: testIcon, isRunning: false, isFrontmost: false),
+            DockItem(id: "trash", label: "Trash", kind: .trash(isFull: false), icon: testIcon, isRunning: false, isFrontmost: false)
+        ]
+        dragPanel.updateContentAndGeometry(items: baseItems, on: testScreen, forceLayout: true)
+        let preDragBarSize = dragPanel.currentBarSize
+        let preDragWindowFrame = dragPanel.frame
+        let preDragItemCount = dragPanel.currentItems.count
+
+        // Enter Finder drag session and deliver a structural refresh adding an unpinned running app
+        dragPanel.beginDragDestination(at: NSPoint(x: 20, y: 20))
+        var expandedItems = baseItems
+        expandedItems.insert(
+            DockItem(id: "running-999-extra", label: "ExtraApp", kind: .application(bundleID: "com.example.extra", url: URL(fileURLWithPath: "/Applications/Extra.app")), icon: testIcon, isRunning: true, isFrontmost: true, runningAppPID: 999),
+            at: 2
+        )
+        dragPanel.updateContentAndGeometry(items: expandedItems, on: testScreen, forceLayout: false)
+        expect(dragPanel.currentItems.count == preDragItemCount
+               && dragPanel.currentBarSize == preDragBarSize
+               && dragPanel.frame == preDragWindowFrame,
+               "updateContentAndGeometry during active CoreDrag must freeze items, barSize, and window frame (Codex P1-01)")
+
+        // End drag session -> deferred structural update reconciles cleanly
+        dragPanel.endDragDestinationAndResync()
+        expect(dragPanel.currentItems.count == expandedItems.count && dragPanel.currentBarSize.width > preDragBarSize.width,
+               "Ending CoreDrag must replay the deferred structural update cleanly (Codex P1-01)")
+
+        // Codex P2-R3-03: Deferred structural update during drag must SURVIVE AutoHide conceal() and be replayed on next reveal()!
+        var thirdItems = expandedItems
+        thirdItems.insert(
+            DockItem(id: "running-1000-second", label: "SecondApp", kind: .application(bundleID: "com.example.second", url: URL(fileURLWithPath: "/Applications/Second.app")), icon: testIcon, isRunning: true, isFrontmost: false, runningAppPID: 1000),
+            at: 3
+        )
+        dragPanel.reveal(animated: false, on: testScreen)
+        dragPanel.beginDragDestination(at: NSPoint(x: 20, y: 20))
+        expect(dragPanel.hasActivePopup,
+               "Active drag destination must also report hasActivePopup==true so AutoHide never conceals mid-drag (Codex P2-R3-03)")
+        dragPanel.updateContentAndGeometry(items: thirdItems, on: testScreen, forceLayout: false)
+        expect(dragPanel.currentItems.count == expandedItems.count,
+               "Third structural update must remain deferred while drag is active")
+        // Simulate external conceal (e.g. multi-monitor FolderStack drag from another screen while this panel conceals)
+        dragPanel.conceal(animated: false)
+        // Next reveal() must consume the preserved deferred update instead of showing stale items!
+        dragPanel.reveal(animated: false, on: testScreen)
+        expect(dragPanel.currentItems.count == thirdItems.count,
+               "Deferred structural update must survive conceal() and replay on next reveal() (Codex P2-R3-03)")
+        dragPanel.conceal(animated: false)
+
+        // Codex P2-04 & P3-05: verify DockTileView cancels all 3 keys (clickBounce, launchBounce, launchBounceSettle)
+        // on BOTH icon AND badge layers when Reduce Motion activates, while preserving clickBounce when only
+        // animateOpeningApplications is disabled.
+        let sampleTile = DockTileView(item: baseItems[1], iconSize: 36)
+        let dummyClick = CABasicAnimation(keyPath: "transform.translation.y")
+        dummyClick.fromValue = 0.0
+        dummyClick.toValue = 7.0
+        dummyClick.duration = 0.5
+        let dummyLaunch = DockLaunchBounceMath.makeKeyframeAnimation(spec: bottom36!)
+        let dummySettle = DockLaunchBounceMath.makeSettleAnimation(keyPath: "transform.translation.y", fromOffset: 10.0)
+        sampleTile.installBounceAnimationForTesting(dummyClick, forKey: "clickBounce")
+        sampleTile.installBounceAnimationForTesting(dummyLaunch, forKey: "launchBounce")
+        sampleTile.installBounceAnimationForTesting(dummySettle, forKey: "launchBounceSettle")
+        sampleTile.cancelLaunchBounceAnimationsImmediately()
+        let afterDisableClick = sampleTile.hasBounceAnimation(forKey: "clickBounce")
+        let afterDisableLaunch = sampleTile.hasBounceAnimation(forKey: "launchBounce")
+        let afterDisableSettle = sampleTile.hasBounceAnimation(forKey: "launchBounceSettle")
+        expect(!afterDisableLaunch.icon && !afterDisableLaunch.badge
+               && !afterDisableSettle.icon && !afterDisableSettle.badge
+               && afterDisableClick.icon && afterDisableClick.badge,
+               "Disabling opening animation must cancel launchBounce & launchBounceSettle on icon+badge while keeping clickBounce (Codex P3-05)")
+
+        // Fresh tile with ALL 3 keys active on BOTH icon and badge -> cancelAllBounceAnimationsImmediately removes all 6!
+        let reduceTile = DockTileView(item: baseItems[1], iconSize: 36)
+        reduceTile.installBounceAnimationForTesting(dummyClick, forKey: "clickBounce")
+        reduceTile.installBounceAnimationForTesting(dummyLaunch, forKey: "launchBounce")
+        reduceTile.installBounceAnimationForTesting(dummySettle, forKey: "launchBounceSettle")
+        reduceTile.cancelAllBounceAnimationsImmediately()
+        let rClick = reduceTile.hasBounceAnimation(forKey: "clickBounce")
+        let rLaunch = reduceTile.hasBounceAnimation(forKey: "launchBounce")
+        let rSettle = reduceTile.hasBounceAnimation(forKey: "launchBounceSettle")
+        expect(!rClick.icon && !rClick.badge && !rLaunch.icon && !rLaunch.badge && !rSettle.icon && !rSettle.badge,
+               "Reduce Motion immediate cancellation must remove ALL 3 keys (clickBounce, launchBounce, launchBounceSettle) on icon and badge (Codex P2-04)")
+    }
+
+    let resDuringActive = DockLaunchBounceMath.resolveHeadroom(activeBounceMaxAmplitude: 24, remainingSettleDuration: 0, remainingSettleAmplitude: 0, reduceMotion: false)
+    expect(resDuringActive.shouldExpand && resDuringActive.amplitude == 24 && resDuringActive.collapseAfterSeconds == nil,
+           "Active bounce must keep headroom expanded without scheduling collapse")
+    // Simulates didLaunch at t=0ms followed by debounced refreshAll() at t=40ms (130 ms settle still remaining!)
+    let resAt40msSettle = DockLaunchBounceMath.resolveHeadroom(activeBounceMaxAmplitude: 0, remainingSettleDuration: 0.130, remainingSettleAmplitude: 24, reduceMotion: false)
+    expect(resAt40msSettle.shouldExpand && resAt40msSettle.amplitude == 24 && resAt40msSettle.collapseAfterSeconds == 0.130,
+           "Debounced refreshAll() at t=40ms must preserve full settle headroom until landing completes (Codex P2-01)")
+    let resAfterSettleDone = DockLaunchBounceMath.resolveHeadroom(activeBounceMaxAmplitude: 0, remainingSettleDuration: 0, remainingSettleAmplitude: 0, reduceMotion: false)
+    expect(!resAfterSettleDone.shouldExpand && resAfterSettleDone.amplitude == 0,
+           "Headroom must collapse cleanly once settle finishes")
+    let resReduceMotionMidSettle = DockLaunchBounceMath.resolveHeadroom(activeBounceMaxAmplitude: 0, remainingSettleDuration: 0.10, remainingSettleAmplitude: 24, reduceMotion: true)
+    expect(!resReduceMotionMidSettle.shouldExpand && resReduceMotionMidSettle.amplitude == 0,
+           "Enabling Reduce Motion mid-settle must cancel headroom expansion immediately (Codex P3-01)")
+
+    expect(DockLaunchBounceMath.effectiveTopHeadroom(idleTopHeadroom: 3, waveTopHeadroom: 40, isWaveExpanded: false, isLaunchBounceActive: false, bounceAmplitude: 0) == 3,
+           "Idle Dock without wave or bounce must preserve tight 3 pt headroom (Issue #9)")
+    expect(DockLaunchBounceMath.effectiveTopHeadroom(idleTopHeadroom: 3, waveTopHeadroom: 40, isWaveExpanded: true, isLaunchBounceActive: false, bounceAmplitude: 0) == 40,
+           "Wave-only Dock must preserve exact 40 pt headroom")
+    let bounceOnlyHeadroom = DockLaunchBounceMath.effectiveTopHeadroom(idleTopHeadroom: 3, waveTopHeadroom: 40, isWaveExpanded: false, isLaunchBounceActive: true, bounceAmplitude: 24)
+    expect(bounceOnlyHeadroom == 30,
+           "Bounce-only Dock must expand top headroom to amp+6 (30 pt) so icon apex & badge never clip")
+    let waveAndBounceHeadroom = DockLaunchBounceMath.effectiveTopHeadroom(idleTopHeadroom: 3, waveTopHeadroom: 40, isWaveExpanded: true, isLaunchBounceActive: true, bounceAmplitude: 24)
+    expect(waveAndBounceHeadroom == 64,
+           "Simultaneous hover wave + launch bounce must stack headroom (64 pt) for zero clipping")
+
+    // Sweep EVERY integer baseIconSize (14...80) across Bottom, Left, Right with and without max 1.42x wave magnification:
+    // verify BOTH the bouncing icon apex AND its actual orientation-specific notification badge stay strictly inside [0, crossThickness] (0.0 pt clip!)
+    var allBoundsUnclipped = true
+    for baseSizeInt in 14...80 {
+        let baseSize = CGFloat(baseSizeInt)
+        let amp = DockLaunchBounceMath.bounceAmplitude(iconSize: baseSize, isEnabled: true, reduceMotion: false)
+        let barH = baseSize + 16.0
+        for waveOn in [false, true] {
+            let magIcon = waveOn ? min(76.0, baseSize * 1.42) : baseSize
+            let liftY: CGFloat = waveOn ? 3.5 : 0.0
+            let hr = DockLaunchBounceMath.effectiveTopHeadroom(
+                idleTopHeadroom: 3,
+                waveTopHeadroom: 40,
+                isWaveExpanded: waveOn,
+                isLaunchBounceActive: true,
+                bounceAmplitude: amp
+            )
+            let crossThickness = barH + hr
+            let slotW = magIcon + 5.0
+            // Bottom edge: tile.y=1, icon=(pad, 9+liftY, magIcon, magIcon), bounce +amp along Y
+            let bottomIconFrame = NSRect(x: 2.5, y: 9.0 + liftY, width: magIcon, height: magIcon)
+            let bottomBadge = DockBadgeLayoutMath.badgeLayout(forIconFrame: bottomIconFrame, badgeText: "99+").frame
+            if 1.0 + bottomIconFrame.maxY + amp > crossThickness || 1.0 + bottomBadge.maxY + amp > crossThickness {
+                allBoundsUnclipped = false
+            }
+            // Left edge: tile.x=1, icon=(9+liftY, pad, magIcon, magIcon), bounce +amp along X
+            let leftIconFrame = NSRect(x: 9.0 + liftY, y: (slotW - magIcon) / 2.0, width: magIcon, height: magIcon)
+            let leftBadge = DockBadgeLayoutMath.badgeLayout(forIconFrame: leftIconFrame, badgeText: "99+").frame
+            if 1.0 + leftIconFrame.maxX + amp > crossThickness || 1.0 + leftBadge.maxX + amp > crossThickness {
+                allBoundsUnclipped = false
+            }
+            // Right edge: rightBarMaxX=hr+barH, tileW=magIcon+liftY+14, tileMinX=rightBarMaxX-1-tileW, icon=(5, pad, magIcon, magIcon), bounce -amp along X
+            let rightTileMinX = (hr + barH) - 1.0 - (magIcon + liftY + 14.0)
+            let rightIconFrame = NSRect(x: 5.0, y: (slotW - magIcon) / 2.0, width: magIcon, height: magIcon)
+            let rightBadge = DockBadgeLayoutMath.badgeLayout(forIconFrame: rightIconFrame, badgeText: "99+").frame
+            if rightTileMinX + rightIconFrame.minX - amp < 0 || rightTileMinX + rightBadge.minX - amp < 0 {
+                allBoundsUnclipped = false
+            }
+        }
+    }
+    expect(allBoundsUnclipped,
+           "Across every integer size 14..80 pt, all 3 edges (Bottom/Left/Right), and wave ON/OFF, icon apex & orientation-specific badge must never clip (Codex P2-01)")
+
+    let screenRect = NSRect(x: 0, y: 0, width: 1920, height: 1080)
+    let barSz = NSSize(width: 520, height: 64)
+    let margin: CGFloat = 6
+    for edge in [DockScreenEdge.bottom, .left, .right] {
+        let idleWin = DockLayoutMath.panelWindowFrame(screenFrame: screenRect, barSize: barSz, edge: edge, margin: margin, topHeadroom: 3, sideHeadroom: 4)
+        let bounceWin = DockLayoutMath.panelWindowFrame(screenFrame: screenRect, barSize: barSz, edge: edge, margin: margin, topHeadroom: bounceOnlyHeadroom, sideHeadroom: 4)
+        switch edge {
+        case .bottom:
+            expect(idleWin.minY + margin == bounceWin.minY + margin && idleWin.minX == bounceWin.minX,
+                   "Bottom Dock capsule anchor must stay invariant (0.0 pt jump) during bounce headroom expansion")
+        case .left:
+            expect(idleWin.minX + margin == bounceWin.minX + margin && idleWin.minY == bounceWin.minY,
+                   "Left Dock capsule anchor must stay invariant (0.0 pt jump) during bounce headroom expansion")
+        case .right:
+            expect(idleWin.minX + 3 == bounceWin.minX + bounceOnlyHeadroom && idleWin.minY == bounceWin.minY,
+                   "Right Dock capsule anchor must stay invariant (0.0 pt jump) during bounce headroom expansion")
+        }
+    }
+
+    // 5. Presentation-translated hit-testing at bounce apex vs Issue #9 transparent headroom click-through (Codex P2-03)
+    // Left Dock, 56 pt icon, capsule x=0..72, rest icon x=10..66, bounce +24 pt -> presented icon x=34..90
+    let leftBarFrame = NSRect(x: 0, y: 100, width: 72, height: 400)
+    let restIconRect = NSRect(x: 10, y: 260, width: 56, height: 56)
+    let apexPresentedRect = DockLaunchBounceMath.presentationTranslatedRect(
+        baseRect: restIconRect,
+        translationX: 24,
+        translationY: 0,
+        maxAmplitude: 24
+    )
+    expect(apexPresentedRect == NSRect(x: 34, y: 260, width: 56, height: 56),
+           "Left-edge apex presentation rect must shift right by +24 pt")
+    expect(DockLayoutMath.isPointInsideInteractiveDock(
+        pointInSliding: NSPoint(x: 80, y: 288),
+        barFrame: leftBarFrame,
+        magnifiedIconFrames: [apexPresentedRect],
+        edge: .left,
+        edgeMargin: 6,
+        isWaveActive: true
+    ), "Pointer at x=80 over mid-air bouncing icon apex must hit the interactive Dock (Codex P2-03)")
+    expect(!DockLayoutMath.isPointInsideInteractiveDock(
+        pointInSliding: NSPoint(x: 80, y: 140),
+        barFrame: leftBarFrame,
+        magnifiedIconFrames: [apexPresentedRect],
+        edge: .left,
+        edgeMargin: 6,
+        isWaveActive: true
+    ), "Pointer at x=80 in empty transparent headroom beside a non-bouncing icon must stay click-through (Issue #9)")
+    expect(!DockLayoutMath.isPointInsideInteractiveDock(
+        pointInSliding: NSPoint(x: 80, y: 288),
+        barFrame: leftBarFrame,
+        magnifiedIconFrames: [restIconRect],
+        edge: .left,
+        edgeMargin: 6,
+        isWaveActive: true
+    ), "When bouncing icon returns to rest (x=10..66), x=80 in transparent headroom must return to click-through")
+
+    // Stationary-pointer ignoresMouseEvents evolution across rest -> apex -> rest without any mouseMoved event (Codex P2-03)
+    let stationaryPt = NSPoint(x: 80, y: 288)
+    let insideAtRest1 = DockLayoutMath.isPointInsideInteractiveDock(pointInSliding: stationaryPt, barFrame: leftBarFrame, magnifiedIconFrames: [restIconRect], edge: .left, edgeMargin: 6, isWaveActive: true)
+    let insideAtApex = DockLayoutMath.isPointInsideInteractiveDock(pointInSliding: stationaryPt, barFrame: leftBarFrame, magnifiedIconFrames: [apexPresentedRect], edge: .left, edgeMargin: 6, isWaveActive: true)
+    let insideAtRest2 = DockLayoutMath.isPointInsideInteractiveDock(pointInSliding: stationaryPt, barFrame: leftBarFrame, magnifiedIconFrames: [restIconRect], edge: .left, edgeMargin: 6, isWaveActive: true)
+    let ignoreAtRest1 = DockLaunchBounceMath.shouldPanelIgnoreMouseEvents(isRevealed: true, isModalContextMenuOpen: false, isDragActive: false, isWindowExpanded: true, pointerInPanelFrame: true, isInsideInteractiveDock: insideAtRest1)
+    let ignoreAtApex = DockLaunchBounceMath.shouldPanelIgnoreMouseEvents(isRevealed: true, isModalContextMenuOpen: false, isDragActive: false, isWindowExpanded: true, pointerInPanelFrame: true, isInsideInteractiveDock: insideAtApex)
+    let ignoreAtRest2 = DockLaunchBounceMath.shouldPanelIgnoreMouseEvents(isRevealed: true, isModalContextMenuOpen: false, isDragActive: false, isWindowExpanded: true, pointerInPanelFrame: true, isInsideInteractiveDock: insideAtRest2)
+    expect(ignoreAtRest1 == true && ignoreAtApex == false && ignoreAtRest2 == true,
+           "Stationary pointer at x=80 must transition ignoresMouseEvents true (rest) -> false (apex) -> true (rest) (Codex P2-03)")
+
+    // Codex P2-R3-04: AutoHide keep-alive must stay true when pointer rests on a presented bouncing/magnified icon
+    // protruding beyond the static keepAliveZone (1920x1080, 54 pt base, 76 pt magnified, 24 pt bounce, 6 pt margin, Y=115 vs static maxY=114).
+    let staticKeepAlive54 = DockLayoutMath.keepAliveZone(screenFrame: screenRect, barSize: NSSize(width: 520, height: 70), bottomMargin: 6, edge: .bottom)
+    let pointerAboveStaticKeepAlive = NSPoint(x: 960, y: staticKeepAlive54.maxY + 1.0)
+    let presentedApexInScreen = NSRect(x: 922, y: 6 + 1 + 9 + 3.5 + 24, width: 76, height: 76) // maxY = 119.5 > 115
+    let presentedRestInScreen = NSRect(x: 922, y: 6 + 1 + 9 + 3.5, width: 76, height: 76) // maxY = 95.5 < 115
+    expect(!staticKeepAlive54.contains(pointerAboveStaticKeepAlive)
+           && DockLaunchBounceMath.isPointerInsideAutoHideKeepAlive(
+               pointerInScreen: pointerAboveStaticKeepAlive,
+               staticKeepAliveZone: staticKeepAlive54,
+               presentedInteractiveIconRectsInScreen: [presentedApexInScreen],
+               hasActivePopup: false
+           )
+           && !DockLaunchBounceMath.isPointerInsideAutoHideKeepAlive(
+               pointerInScreen: pointerAboveStaticKeepAlive,
+               staticKeepAliveZone: staticKeepAlive54,
+               presentedInteractiveIconRectsInScreen: [presentedRestInScreen],
+               hasActivePopup: false
+           ),
+           "AutoHide keep-alive must cover live presented bouncing+magnified icon apex above static keepAliveZone (Codex P2-R3-04)")
+
+    // 6. Launch identity matching (Cryptex/System alias OK, side-by-side copies strictly isolated)
+    let safariID = DockLaunchBounceMath.LaunchIdentity(bundleID: "com.apple.Safari", url: URL(fileURLWithPath: "/Applications/Safari.app"))
+    let cryptexSafariURL = URL(fileURLWithPath: "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app")
+    expect(DockLaunchBounceMath.matches(identity: safariID, bundleID: "com.apple.Safari", url: cryptexSafariURL),
+           "Safari in /Applications must match macOS Cryptex /System/.../Safari.app alias")
+    let xcodeID = DockLaunchBounceMath.LaunchIdentity(bundleID: "com.apple.dt.Xcode", url: URL(fileURLWithPath: "/Applications/Xcode.app"))
+    let xcodeBetaURL = URL(fileURLWithPath: "/Applications/Xcode-beta.app")
+    expect(!DockLaunchBounceMath.matches(identity: xcodeID, bundleID: "com.apple.dt.Xcode", url: xcodeBetaURL),
+           "Distinct copies (Xcode.app vs Xcode-beta.app) must NEVER cross-bounce")
+    expect(!DockLaunchBounceMath.matches(identity: xcodeID, kind: .finder),
+           "Non-application DockItemKind must never match a launch identity")
+    expect(DockLaunchBounceMath.matches(identity: xcodeID, bundleID: "com.apple.dt.Xcode", url: nil),
+           "URL-less workspace stop notification must match identity by bundleID when unambiguous")
+
+    // 7. Completion & workspace transition decisions
+    expect(!DockLaunchBounceMath.shouldContinueBounceAfterOpenCompletion(errorPresent: true, isFinishedLaunching: false, isActive: false, isTerminated: false),
+           "Launch error must stop bounce immediately")
+    expect(!DockLaunchBounceMath.shouldContinueBounceAfterOpenCompletion(errorPresent: false, isFinishedLaunching: true, isActive: false, isTerminated: false),
+           "Already finished launch must stop bounce immediately")
+    expect(!DockLaunchBounceMath.shouldContinueBounceAfterOpenCompletion(errorPresent: false, isFinishedLaunching: false, isActive: true, isTerminated: false),
+           "Already active app must stop bounce immediately")
+    expect(!DockLaunchBounceMath.shouldContinueBounceAfterOpenCompletion(errorPresent: false, isFinishedLaunching: false, isActive: false, isTerminated: true),
+           "Terminated app must stop bounce immediately")
+    expect(DockLaunchBounceMath.shouldContinueBounceAfterOpenCompletion(errorPresent: false, isFinishedLaunching: false, isActive: false, isTerminated: false),
+           "Spawned app with isFinishedLaunching==false must continue bouncing until didLaunch/didActivate")
+    expect(!DockLaunchBounceMath.shouldContinueBounceAfterOpenCompletion(errorPresent: false, isFinishedLaunching: nil, isActive: nil, isTerminated: nil),
+           "Missing runningApp metadata on completion must fail safe and stop bouncing")
+
+    // 8. Coordinator lifecycle: deduplication, concurrent launches, strict PID isolation (Codex P2-02), expiration, stopAll
+    let coord = DockLaunchBounceCoordinator(maxDuration: 4.5, scheduleTimeout: false)
+    var changeCount = 0
+    coord.onChange = { changeCount += 1 }
+
+    let appAURL = URL(fileURLWithPath: "/Applications/AppAlpha.app")
+    let appBURL = URL(fileURLWithPath: "/Applications/AppBeta.app")
+    let kindA: DockItemKind = .application(bundleID: "com.example.alpha", url: appAURL)
+    let kindB: DockItemKind = .application(bundleID: "com.example.beta", url: appBURL)
+
+    let tokA = coord.beginLaunch(bundleID: "com.example.alpha", url: appAURL, now: 100.0)
+    expect(coord.activeCount == 1 && coord.activeToken(for: kindA) == tokA && changeCount == 1,
+           "beginLaunch must register active bounce and notify onChange")
+    let tokADup = coord.beginLaunch(bundleID: "com.example.alpha", url: appAURL, now: 100.4)
+    expect(tokADup == tokA && coord.activeCount == 1 && changeCount == 1,
+           "Repeated click on already-bouncing app must reuse token without resetting animation")
+
+    let tokB = coord.beginLaunch(bundleID: "com.example.beta", url: appBURL, now: 100.5)
+    expect(tokB != tokA && coord.activeCount == 2 && coord.activeToken(for: kindB) == tokB,
+           "Two concurrent app launches must bounce independently")
+
+    // App A spawns but hasn't finished launching yet -> records PID 4242 and keeps bouncing
+    coord.handleOpenCompletion(token: tokA, errorPresent: false, runningPID: 4242, isFinishedLaunching: false, isActive: false, isTerminated: false)
+    expect(coord.activeToken(for: kindA) == tokA && coord.activeCount == 2,
+           "Spawning openCompletion (isFinishedLaunching==false) must keep bounce alive and record PID")
+
+    // Codex P2-02 Adversarial Case 1: Late termination from older PID 101 at SAME path must NOT cancel launching PID 4242!
+    coord.handleWorkspaceAppEvent(pid: 101, bundleID: "com.example.alpha", url: appAURL, isFinishedLaunching: false, isActive: false, isTerminated: true)
+    expect(coord.activeToken(for: kindA) == tokA && coord.activeCount == 2,
+           "Late didTerminate of different PID 101 at identical path must NOT cancel launching PID 4242 (Codex P2-02)")
+
+    // Codex P2-02 Per-tile PID isolation: an unpinned sibling instance tile running-101-... must NOT bounce for launching PID 4242
+    expect(coord.activeToken(for: kindA, itemID: "running-101-/Applications/AppAlpha.app", runningAppPID: 101) == nil,
+           "Unpinned running tile for sibling PID 101 must NOT bounce alongside launching PID 4242 (Codex P2-02)")
+    expect(coord.activeToken(for: kindA, itemID: "running-4242-/Applications/AppAlpha.app", runningAppPID: 4242) == tokA,
+           "Unpinned running tile matching launching PID 4242 must match active bounce")
+    expect(coord.activeToken(for: kindA, itemID: "pinned-alpha-0", runningAppPID: 101) == nil,
+           "Pinned tile bound to distinct already-running PID 101 must NOT bounce for launching PID 4242")
+
+    // Stale/unknown token cannot stop App A or App B
+    coord.handleOpenCompletion(token: 99999, errorPresent: true, runningPID: nil, isFinishedLaunching: nil, isActive: nil, isTerminated: nil)
+    expect(coord.activeCount == 2,
+           "Stale completion token must be ignored")
+
+    // Workspace event matching PID 4242 (even with nil URL/bundleID) stops ONLY App A
+    coord.handleWorkspaceAppEvent(pid: 4242, bundleID: nil, url: nil, isFinishedLaunching: true, isActive: false, isTerminated: false)
+    expect(coord.activeToken(for: kindA) == nil && coord.activeToken(for: kindB) == tokB && coord.activeCount == 1,
+           "didLaunch matching App A PID must stop ONLY App A while App B continues bouncing")
+
+    // Codex P2-02 Adversarial Case 2: Two distinct copies sharing same bundleID; URL-less didLaunch for copy 1 (PID 501)
+    // must stop ONLY copy 1 (or neither when PID is nil & ambiguous), NEVER copy 2 (PID 502)!
+    let copy1URL = URL(fileURLWithPath: "/Applications/Editor.app")
+    let copy2URL = URL(fileURLWithPath: "/Applications/Editor Beta.app")
+    let copy1Kind: DockItemKind = .application(bundleID: "com.example.editor", url: copy1URL)
+    let copy2Kind: DockItemKind = .application(bundleID: "com.example.editor", url: copy2URL)
+    let tokCopy1 = coord.beginLaunch(bundleID: "com.example.editor", url: copy1URL, initialPID: 501, now: 101.0)
+    let tokCopy2 = coord.beginLaunch(bundleID: "com.example.editor", url: copy2URL, initialPID: 502, now: 101.1)
+    // Ambiguous URL-less & PID-less didLaunch must NOT cancel both copies
+    coord.handleWorkspaceAppEvent(pid: nil, bundleID: "com.example.editor", url: nil, isFinishedLaunching: true, isActive: false, isTerminated: false)
+    expect(coord.activeToken(for: copy1Kind) == tokCopy1 && coord.activeToken(for: copy2Kind) == tokCopy2,
+           "Ambiguous URL-less/PID-less notification must NOT cancel two copies sharing bundleID (Codex P2-02)")
+    // URL-less didLaunch WITH PID 501 stops ONLY copy 1 while copy 2 keeps bouncing
+    coord.handleWorkspaceAppEvent(pid: 501, bundleID: "com.example.editor", url: nil, isFinishedLaunching: true, isActive: false, isTerminated: false)
+    expect(coord.activeToken(for: copy1Kind) == nil && coord.activeToken(for: copy2Kind) == tokCopy2,
+           "URL-less didLaunch for PID 501 must stop ONLY copy 1 and preserve copy 2 (PID 502) (Codex P2-02)")
+    coord.handleWorkspaceAppEvent(pid: 502, bundleID: "com.example.editor", url: nil, isFinishedLaunching: true, isActive: false, isTerminated: false)
+    expect(coord.activeToken(for: copy2Kind) == nil,
+           "URL-less didLaunch for PID 502 must stop copy 2 cleanly")
+
+    // Codex R2 P2-02 Adversarial Case A: Old instance terminating WITH isFinishedLaunching==true must NOT cancel
+    // a newly clicked PID-less launch at the same bundle path!
+    let launchWallNow = Date(timeIntervalSince1970: 2_000_000)
+    let tokFresh = coord.beginLaunch(bundleID: "com.example.gamma", url: URL(fileURLWithPath: "/Applications/Gamma.app"), initialPID: nil, now: 102.0, wallClockNow: launchWallNow)
+    coord.handleWorkspaceAppEvent(
+        pid: 801,
+        bundleID: "com.example.gamma",
+        url: URL(fileURLWithPath: "/Applications/Gamma.app"),
+        launchDate: launchWallNow.addingTimeInterval(-30.0),
+        isFinishedLaunching: true,
+        isActive: false,
+        isTerminated: true
+    )
+    expect(coord.activeToken(for: .application(bundleID: "com.example.gamma", url: URL(fileURLWithPath: "/Applications/Gamma.app"))) == tokFresh,
+           "Terminating older instance (even with isFinishedLaunching==true) must NOT cancel fresh PID-less launch (Codex R2 P2-02A)")
+    coord.handleWorkspaceAppEvent(pid: 802, bundleID: "com.example.gamma", url: URL(fileURLWithPath: "/Applications/Gamma.app"), launchDate: launchWallNow, isFinishedLaunching: true, isActive: false, isTerminated: false)
+
+    // Codex R2 P2-02 Adversarial Case B: Two distinct PIDs (101 & 202) launching at IDENTICAL bundle path stay isolated!
+    let samePathURL = URL(fileURLWithPath: "/Applications/MultiInst.app")
+    let samePathKind: DockItemKind = .application(bundleID: "com.example.multi", url: samePathURL)
+    let tok101 = coord.beginLaunch(bundleID: "com.example.multi", url: samePathURL, initialPID: 101, now: 102.2)
+    let tok202 = coord.beginLaunch(bundleID: "com.example.multi", url: samePathURL, initialPID: 202, now: 102.3)
+    expect(tok101 != tok202
+           && coord.activeToken(for: samePathKind, itemID: "running-101-/Applications/MultiInst.app", runningAppPID: 101) == tok101
+           && coord.activeToken(for: samePathKind, itemID: "running-202-/Applications/MultiInst.app", runningAppPID: 202) == tok202,
+           "Two distinct launching PIDs at identical bundle path must receive independent tokens (Codex R2 P2-02B)")
+    coord.handleWorkspaceAppEvent(pid: 101, bundleID: "com.example.multi", url: samePathURL, isFinishedLaunching: true, isActive: false, isTerminated: false)
+    expect(coord.activeToken(for: samePathKind, itemID: "running-101-/Applications/MultiInst.app", runningAppPID: 101) == nil
+           && coord.activeToken(for: samePathKind, itemID: "running-202-/Applications/MultiInst.app", runningAppPID: 202) == tok202,
+           "Completing PID 101 must leave sibling PID 202 at identical path bouncing (Codex R2 P2-02B)")
+    coord.handleWorkspaceAppEvent(pid: 202, bundleID: "com.example.multi", url: samePathURL, isFinishedLaunching: true, isActive: false, isTerminated: false)
+
+    // Codex R2 P2-02 Adversarial Case C: Two PID-less copies sharing bundleID must NOT both be pruned by URL-less snapshot in periodicTick!
+    let tokNoPID1 = coord.beginLaunch(bundleID: "com.example.editor", url: copy1URL, initialPID: nil, now: 102.5, wallClockNow: launchWallNow)
+    let tokNoPID2 = coord.beginLaunch(bundleID: "com.example.editor", url: copy2URL, initialPID: nil, now: 102.6, wallClockNow: launchWallNow)
+    coord.pruneFinishedUsingSnapshots([
+        .init(pid: 901, bundleID: "com.example.editor", bundleURL: nil, launchDate: launchWallNow, isFinishedLaunching: true, isActive: false, isTerminated: false)
+    ], now: 103.0)
+    expect(coord.activeToken(for: copy1Kind) == tokNoPID1 && coord.activeToken(for: copy2Kind) == tokNoPID2,
+           "periodicTick snapshot with nil bundleURL must NOT cancel two PID-less copies sharing bundleID (Codex R2 P2-02C)")
+    // Snapshot with explicit copy1URL prunes ONLY copy 1 while copy 2 remains active
+    coord.pruneFinishedUsingSnapshots([
+        .init(pid: 901, bundleID: "com.example.editor", bundleURL: copy1URL, launchDate: launchWallNow, isFinishedLaunching: true, isActive: false, isTerminated: false)
+    ], now: 103.1)
+    expect(coord.activeToken(for: copy1Kind) == nil && coord.activeToken(for: copy2Kind) == tokNoPID2,
+           "periodicTick snapshot with explicit copy1URL must prune ONLY copy 1 (Codex R2 P2-02C)")
+    coord.pruneFinishedUsingSnapshots([
+        .init(pid: 902, bundleID: "com.example.editor", bundleURL: copy2URL, launchDate: launchWallNow, isFinishedLaunching: true, isActive: false, isTerminated: false)
+    ], now: 103.2)
+    expect(coord.activeToken(for: copy2Kind) == nil,
+           "periodicTick snapshot with explicit copy2URL must prune copy 2 cleanly")
+
+    // Codex R3 P2-R3-01: Click (PID nil -> T1), willLaunch PID 101 adopts T1, willLaunch PID 202 creates T2,
+    // then openCompletion(token: T1, runningPID: 202) must NOT delete or overwrite PID 101!
+    let r3Coord = DockLaunchBounceCoordinator(maxDuration: 4.5, scheduleTimeout: false)
+    let raceURL = URL(fileURLWithPath: "/Applications/RaceApp.app")
+    let raceKind: DockItemKind = .application(bundleID: "com.example.race", url: raceURL)
+    let r3T1 = r3Coord.beginLaunch(bundleID: "com.example.race", url: raceURL, initialPID: nil, now: 10.0)
+    let r3Adopt101 = r3Coord.beginLaunch(bundleID: "com.example.race", url: raceURL, initialPID: 101, now: 10.05)
+    let r3T2 = r3Coord.beginLaunch(bundleID: "com.example.race", url: raceURL, initialPID: 202, now: 10.10)
+    expect(r3Adopt101 == r3T1 && r3T2 != r3T1 && r3Coord.activeCount == 2,
+           "willLaunch 101 must adopt T1 while willLaunch 202 allocates independent T2")
+    // Variant 1: completion for T1 returns PID 202 with isFinishedLaunching==false -> must NOT duplicate PID 202 or overwrite 101
+    r3Coord.handleOpenCompletion(token: r3T1, errorPresent: false, runningPID: 202, isFinishedLaunching: false, isActive: false, isTerminated: false)
+    expect(r3Coord.activeToken(for: raceKind, itemID: "running-101-/Applications/RaceApp.app", runningAppPID: 101) == r3T1
+           && r3Coord.activeToken(for: raceKind, itemID: "running-202-/Applications/RaceApp.app", runningAppPID: 202) == r3T2,
+           "openCompletion(T1, pid=202, finished=false) must preserve T1->101 and T2->202 without duplicate PID (Codex P2-R3-01)")
+    // Variant 2: completion for T1 returns PID 202 with isFinishedLaunching==true -> cancels ONLY T2 (202), leaving T1 (101) alive!
+    r3Coord.handleOpenCompletion(token: r3T1, errorPresent: false, runningPID: 202, isFinishedLaunching: true, isActive: false, isTerminated: false)
+    r3Coord.handleWorkspaceAppEvent(pid: 202, bundleID: "com.example.race", url: raceURL, isFinishedLaunching: true, isActive: false, isTerminated: false)
+    expect(r3Coord.activeCount == 1
+           && r3Coord.activeToken(for: raceKind, itemID: "running-101-/Applications/RaceApp.app", runningAppPID: 101) == r3T1,
+           "openCompletion(T1, pid=202, finished=true) followed by didLaunch(202) must keep PID 101 bouncing (Codex P2-R3-01)")
+    r3Coord.stopAll()
+
+    // Codex R3 P2-R3-02: Ambiguous URL/PID events must NEVER cancel two competing launches!
+    // Case 1: Two known PIDs at identical path + termination event with pid == -1 and launchDate == nil
+    let p1 = r3Coord.beginLaunch(bundleID: "com.example.race", url: raceURL, initialPID: 301, now: 20.0)
+    let p2 = r3Coord.beginLaunch(bundleID: "com.example.race", url: raceURL, initialPID: 302, now: 20.1)
+    r3Coord.handleWorkspaceAppEvent(pid: -1, bundleID: "com.example.race", url: raceURL, launchDate: nil, isFinishedLaunching: false, isActive: false, isTerminated: true)
+    expect(r3Coord.activeCount == 2
+           && r3Coord.activeToken(for: raceKind, itemID: "running-301-/Applications/RaceApp.app", runningAppPID: 301) == p1
+           && r3Coord.activeToken(for: raceKind, itemID: "running-302-/Applications/RaceApp.app", runningAppPID: 302) == p2,
+           "Ambiguous didTerminate with pid=-1 and nil launchDate must NOT cancel two known PIDs at identical path (Codex P2-R3-02)")
+    r3Coord.stopAll()
+
+    // Case 2 & 3: Two copies with identical filename & bundleID at distinct paths + ONE AppTranslocation event/snapshot
+    let dupA = URL(fileURLWithPath: "/Applications/Twin.app")
+    let dupB = URL(fileURLWithPath: "/Users/test/Desktop/Twin.app")
+    let translocURL = URL(fileURLWithPath: "/private/var/folders/xx/yy/T/AppTranslocation/1234/d/Twin.app")
+    let dupAKind: DockItemKind = .application(bundleID: "com.example.twin", url: dupA)
+    let dupBKind: DockItemKind = .application(bundleID: "com.example.twin", url: dupB)
+    let tDupA = r3Coord.beginLaunch(bundleID: "com.example.twin", url: dupA, initialPID: nil, now: 30.0)
+    let tDupB = r3Coord.beginLaunch(bundleID: "com.example.twin", url: dupB, initialPID: nil, now: 30.1)
+    r3Coord.handleWorkspaceAppEvent(pid: nil, bundleID: "com.example.twin", url: translocURL, isFinishedLaunching: true, isActive: false, isTerminated: false)
+    expect(r3Coord.activeCount == 2 && r3Coord.activeToken(for: dupAKind) == tDupA && r3Coord.activeToken(for: dupBKind) == tDupB,
+           "Ambiguous AppTranslocation didLaunch must NOT cancel two distinct copies sharing name & bundleID (Codex P2-R3-02)")
+    r3Coord.pruneFinishedUsingSnapshots([
+        .init(pid: 0, bundleID: "com.example.twin", bundleURL: translocURL, isFinishedLaunching: true, isActive: false, isTerminated: false)
+    ], now: 30.5)
+    expect(r3Coord.activeCount == 2 && r3Coord.activeToken(for: dupAKind) == tDupA && r3Coord.activeToken(for: dupBKind) == tDupB,
+           "Ambiguous AppTranslocation snapshot in periodicTick must NOT cancel two distinct copies (Codex P2-R3-02)")
+    r3Coord.stopAll()
+
+    // Codex R4 P2-R4-01 Full lifecycle sequences (willLaunch -> openCompletion -> didLaunch -> didActivate/snapshot)
+    // Repro A1: Click A (T1), Click B (T2), translocated willLaunch(202), openCompletion(T2, pid=202, finished=true), didLaunch(202) -> A alive, B stopped!
+    let r4Coord = DockLaunchBounceCoordinator(maxDuration: 4.5, scheduleTimeout: false)
+    let r4A1 = r4Coord.beginLaunch(bundleID: "com.example.twin", url: dupA, initialPID: nil, now: 40.0)
+    let r4B1 = r4Coord.beginLaunch(bundleID: "com.example.twin", url: dupB, initialPID: nil, now: 40.1)
+    _ = r4Coord.beginLaunch(bundleID: "com.example.twin", url: translocURL, initialPID: 202, now: 40.2)
+    r4Coord.handleOpenCompletion(token: r4B1, errorPresent: false, runningPID: 202, isFinishedLaunching: true, isActive: false, isTerminated: false, now: 40.3)
+    r4Coord.handleWorkspaceAppEvent(pid: 202, bundleID: "com.example.twin", url: translocURL, isFinishedLaunching: true, isActive: false, isTerminated: false, now: 40.35)
+    r4Coord.handleWorkspaceAppEvent(pid: 202, bundleID: "com.example.twin", url: translocURL, isFinishedLaunching: true, isActive: true, isTerminated: false, now: 40.40)
+    r4Coord.pruneFinishedUsingSnapshots([
+        .init(pid: 202, bundleID: "com.example.twin", bundleURL: translocURL, isFinishedLaunching: true, isActive: true, isTerminated: false)
+    ], now: 40.8)
+    expect(r4Coord.activeCount == 1 && r4Coord.activeToken(for: dupAKind) == r4A1 && r4Coord.activeToken(for: dupBKind) == nil,
+           "Translocated B finishing (finished=true) + didLaunch + didActivate + snapshot must leave Copy A alive (Codex P2-R4-01 Repro A/B)")
+    r4Coord.stopAll()
+
+    // Repro A2: Same sequence with finished=false -> openCompletion merges shell into B, didLaunch(202) stops ONLY B, didActivate(202) leaves A alive!
+    let r4A2 = r4Coord.beginLaunch(bundleID: "com.example.twin", url: dupA, initialPID: nil, now: 50.0)
+    let r4B2 = r4Coord.beginLaunch(bundleID: "com.example.twin", url: dupB, initialPID: nil, now: 50.1)
+    _ = r4Coord.beginLaunch(bundleID: "com.example.twin", url: translocURL, initialPID: 202, now: 50.2)
+    r4Coord.handleOpenCompletion(token: r4B2, errorPresent: false, runningPID: 202, isFinishedLaunching: false, isActive: false, isTerminated: false, now: 50.3)
+    r4Coord.handleWorkspaceAppEvent(pid: 202, bundleID: "com.example.twin", url: translocURL, isFinishedLaunching: true, isActive: false, isTerminated: false, now: 50.5)
+    r4Coord.handleWorkspaceAppEvent(pid: 202, bundleID: "com.example.twin", url: translocURL, isFinishedLaunching: true, isActive: true, isTerminated: false, now: 50.6)
+    expect(r4Coord.activeCount == 1 && r4Coord.activeToken(for: dupAKind) == r4A2 && r4Coord.activeToken(for: dupBKind) == nil,
+           "Translocated B (finished=false) -> didLaunch(202) -> didActivate(202) must stop ONLY B and keep Copy A alive (Codex P2-R4-01)")
+    r4Coord.stopAll()
+
+    // Repro A3 (Reverse arrival order: didLaunch(202) arrives BEFORE openCompletion(T2, pid=202, finished=false)):
+    let r4A3 = r4Coord.beginLaunch(bundleID: "com.example.twin", url: dupA, initialPID: nil, now: 60.0)
+    let r4B3 = r4Coord.beginLaunch(bundleID: "com.example.twin", url: dupB, initialPID: nil, now: 60.1)
+    _ = r4Coord.beginLaunch(bundleID: "com.example.twin", url: translocURL, initialPID: 202, now: 60.2)
+    r4Coord.handleWorkspaceAppEvent(pid: 202, bundleID: "com.example.twin", url: translocURL, isFinishedLaunching: true, isActive: false, isTerminated: false, now: 60.25)
+    r4Coord.handleOpenCompletion(token: r4B3, errorPresent: false, runningPID: 202, isFinishedLaunching: false, isActive: false, isTerminated: false, now: 60.30)
+    expect(r4Coord.activeCount == 1 && r4Coord.activeToken(for: dupAKind) == r4A3 && r4Coord.activeToken(for: dupBKind) == nil,
+           "Reverse arrival order (didLaunch before openCompletion) must stop B cleanly via tombstone while preserving A (Codex P2-R4-01)")
+    r4Coord.stopAll()
+
+    // Repro Tile Assignment: Single external translocated launch must NOT animate two distinct pinned Twin.app copies,
+    // while a single pinned Safari.app + Cryptex launch DOES animate Safari cleanly!
+    _ = r4Coord.beginLaunch(bundleID: "com.example.twin", url: translocURL, initialPID: 303, now: 70.0)
+    let twoTwinTiles: [DockLaunchBounceCoordinator.TileDescriptor] = [
+        .init(index: 0, identity: DockLaunchBounceMath.LaunchIdentity(bundleID: "com.example.twin", url: dupA), itemID: "pinned-twin-0", runningAppPID: nil),
+        .init(index: 1, identity: DockLaunchBounceMath.LaunchIdentity(bundleID: "com.example.twin", url: dupB), itemID: "pinned-twin-1", runningAppPID: nil)
+    ]
+    expect(r4Coord.resolveActiveBounces(forTiles: twoTwinTiles).isEmpty,
+           "External ambiguous AppTranslocation launch must NOT bounce two distinct pinned copies sharing name & bundleID (Codex P2-R4-01)")
+    // Codex R5 P2: After DockModelReader.buildItems() runs AppInstanceMatcher.preferredIndex and infers
+    // PID 303 onto BOTH pinned Twin copies ([303, 303]), ambiguous AppTranslocation still must NOT bounce both!
+    let twoTwinTilesAfterRefresh: [DockLaunchBounceCoordinator.TileDescriptor] = [
+        .init(index: 0, identity: DockLaunchBounceMath.LaunchIdentity(bundleID: "com.example.twin", url: dupA), itemID: "pinned-twin-0", runningAppPID: 303),
+        .init(index: 1, identity: DockLaunchBounceMath.LaunchIdentity(bundleID: "com.example.twin", url: dupB), itemID: "pinned-twin-1", runningAppPID: 303)
+    ]
+    expect(r4Coord.resolveActiveBounces(forTiles: twoTwinTilesAfterRefresh).isEmpty,
+           "After AppInstanceMatcher assigns inferred PID [303, 303] to both pinned Twin copies, translocated bounce must remain suppressed (Codex R5 P2)")
+    r4Coord.stopAll()
+
+    // Exact-path launch of Copy B with PID 303 MUST bounce ONLY tile 1 even if tile 0 also inferred PID 303!
+    let tokExactB303 = r4Coord.beginLaunch(bundleID: "com.example.twin", url: dupB, initialPID: 303, now: 75.0)
+    let exactBAssigned = r4Coord.resolveActiveBounces(forTiles: twoTwinTilesAfterRefresh)
+    expect(exactBAssigned.count == 1 && exactBAssigned[1]?.token == tokExactB303 && exactBAssigned[0] == nil,
+           "Exact-path launch of Copy B (PID 303) must bounce ONLY Copy B tile even when both tiles carry inferred PID 303 (Codex R5 P2)")
+    r4Coord.stopAll()
+
+    // Codex R5 P3: Click Copy A followed by translocated willLaunch with invalid PID -1 must not leak a second ghost bounce
+    let tokP3A = r4Coord.beginLaunch(bundleID: "com.example.twin", url: dupA, initialPID: nil, now: 78.0)
+    let tokP3Will = r4Coord.beginLaunch(bundleID: "com.example.twin", url: translocURL, initialPID: -1, now: 78.05)
+    r4Coord.handleOpenCompletion(token: tokP3A, errorPresent: false, runningPID: 303, isFinishedLaunching: true, isActive: false, isTerminated: false, now: 78.10)
+    r4Coord.handleWorkspaceAppEvent(pid: 303, bundleID: "com.example.twin", url: translocURL, isFinishedLaunching: true, isActive: false, isTerminated: false, now: 78.15)
+    expect(tokP3Will == tokP3A && r4Coord.activeCount == 0,
+           "Translocated willLaunch with invalid PID -1 must reuse pending unique click and leave 0 residual bounces after completion (Codex R5 P3)")
+    r4Coord.stopAll()
+
+    let tokSafariCryptex = r4Coord.beginLaunch(bundleID: "com.apple.Safari", url: cryptexSafariURL, initialPID: 404, now: 80.0)
+    let safariTiles: [DockLaunchBounceCoordinator.TileDescriptor] = [
+        .init(index: 0, identity: safariID, itemID: "pinned-safari-0", runningAppPID: 404)
+    ]
+    expect(r4Coord.resolveActiveBounces(forTiles: safariTiles)[0]?.token == tokSafariCryptex,
+           "Single unambiguous Cryptex Safari launch must still match pinned /Applications/Safari.app tile (even after PID 404 refresh)")
+    r4Coord.stopAll()
+
+    // Prune before deadline keeps App B; prune at deadline clears App B
+    coord.pruneExpiredOrFinished(now: 104.0)
+    expect(coord.activeToken(for: kindB) == tokB,
+           "pruneExpiredOrFinished before deadline must keep active launch")
+    coord.pruneExpiredOrFinished(now: 105.0)
+    expect(!coord.hasActiveBounces && coord.activeToken(for: kindB) == nil,
+           "pruneExpiredOrFinished at/after deadline must guarantee bounded bounce termination")
+
+    // stopAll clears everything and is idempotent
+    _ = coord.beginLaunch(bundleID: "com.example.alpha", url: appAURL, now: 200.0)
+    let beforeStopAll = changeCount
+    coord.stopAll()
+    coord.stopAll()
+    expect(!coord.hasActiveBounces && changeCount == beforeStopAll + 1,
+           "stopAll must clear active bounces and fire onChange exactly once")
+
+    // 9. Settings persistence & default=false in isolated suite (fork tweak: no opening bounce by default)
+    let suiteName = "io.github.fgomsan.MultiScreenDock.tests.v1140.\(UUID().uuidString)"
+    if let suite = UserDefaults(suiteName: suiteName) {
+        defer { suite.removePersistentDomain(forName: suiteName) }
+        let s = DockSettings(defaults: suite)
+        var settingsChanged = 0
+        s.onChange = { settingsChanged += 1 }
+        expect(s.animateOpeningApplications == false,
+               "animateOpeningApplications must default to false (fork tweak: no opening bounce by user preference)")
+        s.animateOpeningApplications = true
+        expect(s.animateOpeningApplications == true && settingsChanged == 1,
+               "Setting animateOpeningApplications=true must persist and trigger onChange")
+        let sReloaded = DockSettings(defaults: suite)
+        expect(sReloaded.animateOpeningApplications == true,
+               "animateOpeningApplications must persist across DockSettings reloads")
+    } else {
+        expect(false, "Failed to allocate isolated UserDefaults suite for v1.14.0 tests")
+    }
+
+    // 10. All 8 languages localized using side-effect-free L10n.overrideLanguageForTesting & measured against actual checkbox width (Codex P3-04)
+    let prevOverride = L10n.overrideLanguageForTesting
+    defer { L10n.overrideLanguageForTesting = prevOverride }
+    let checkboxTextBudget = PreferencesWindowController.fixedWidth - 36 - 32 - 24 // 508 pt usable text width inside card checkbox
+    let checkboxFont = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+    var localizedLabels = Set<String>()
+    for lang in AppLanguage.allCases where lang != .system {
+        L10n.overrideLanguageForTesting = lang
+        let title = L10n.animateOpeningApplications
+        let renderedWidth = ceil((title as NSString).size(withAttributes: [.font: checkboxFont]).width)
+        expect(!title.isEmpty && renderedWidth <= checkboxTextBudget,
+               "L10n.animateOpeningApplications for \(lang.rawValue) ('\(title)', \(renderedWidth) pt) must fit inside Preferences checkbox (\(checkboxTextBudget) pt)")
+        localizedLabels.insert(title)
+    }
+    expect(localizedLabels.count == 8,
+           "All 8 languages must provide distinct translations for L10n.animateOpeningApplications")
+}
+
 @main
 struct TestRunner {
+    @MainActor
     static func main() {
         testIconSizingNeverOverflowsDisplay()
         testTriggerZoneStrictlyInsideKeepAliveZone()
@@ -2452,6 +4761,12 @@ struct TestRunner {
         testV180MenuBarPersistenceAndNotificationBadges()
         testV190WindowCyclingAndFolderStackSymlinksAliases()
         testV1100CascadingListHoverPlacementAndSafeTriangle()
+        testV1110DynamicListSizingInternalDropValidationAndSettings()
+        testV1120WindowPreviewsMatchingLayoutCorridorCacheAndSettings()
+        testV1121StaleProcessLivenessAndAccessibilityGuidance()
+        testV1122PreviewDeduplicationAndMinimizedThumbnails()
+        testV1130AppSpecificRightClickContextMenu()
+        testV1140OpeningBounceAnimationAndSettings()
 
         print("MultiScreenDock Tests: \(passedTests) passed, \(failedTests) failed.")
         if failedTests > 0 {

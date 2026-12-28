@@ -110,6 +110,8 @@ final class MultiScreenController {
     private var isScreensAsleep: Bool = false
     private var workspaceDebounceWorkItem: DispatchWorkItem?
     private var lastNativeInsetsSignature: String = ""
+    private var lastRunningAppsSignature: String = ""
+    private var lastKnownAccessibilityTrusted: Bool = LiveAppMenuIntrospector.isAccessibilityTrusted
     private var lastMouseEvalTime: CFAbsoluteTime = 0
 
     private init() {}
@@ -119,17 +121,28 @@ final class MultiScreenController {
         DockSettings.shared.onChange = { [weak self] in
             DockWindowSpaceReserver.shared.invalidatePendingAdjustments()
             self?.cancelAllPendingTransitions()
+            if !DockSettings.shared.animateOpeningApplications {
+                MainActor.assumeIsolated {
+                    DockLaunchBounceCoordinator.shared.stopAll()
+                }
+            }
             DockBadgeReader.shared.refreshIfNeeded(force: true)
             self?.refreshAll(forceLayout: true)
         }
         DockBadgeReader.shared.onSnapshotChange = { [weak self] in
             self?.refreshAll(forceLayout: false)
         }
+        MainActor.assumeIsolated {
+            DockLaunchBounceCoordinator.shared.onChange = { [weak self] in
+                self?.syncLaunchBounceAnimations()
+            }
+        }
 
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(handleScreenChange), name: NSApplication.didChangeScreenParametersNotification, object: nil)
 
         let wsnc = NSWorkspace.shared.notificationCenter
+        wsnc.addObserver(self, selector: #selector(handleWillLaunchApplication(_:)), name: NSWorkspace.willLaunchApplicationNotification, object: nil)
         let wsEvents: [NSNotification.Name] = [
             NSWorkspace.didLaunchApplicationNotification,
             NSWorkspace.didTerminateApplicationNotification,
@@ -138,11 +151,12 @@ final class MultiScreenController {
             NSWorkspace.didUnhideApplicationNotification
         ]
         for name in wsEvents {
-            wsnc.addObserver(self, selector: #selector(handleWorkspaceEvent), name: name, object: nil)
+            wsnc.addObserver(self, selector: #selector(handleWorkspaceEvent(_:)), name: name, object: nil)
         }
         wsnc.addObserver(self, selector: #selector(handleActiveSpaceDidChange), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         wsnc.addObserver(self, selector: #selector(handleScreensDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
         wsnc.addObserver(self, selector: #selector(handleScreensDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        wsnc.addObserver(self, selector: #selector(handleAccessibilityDisplayOptionsChanged), name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
 
         DistributedNotificationCenter.default().addObserver(
             self,
@@ -249,24 +263,91 @@ final class MultiScreenController {
         evaluateAutoHideState(at: mousePos)
     }
 
+    @MainActor
     @objc private func handleScreenChange() {
         axFullscreenGeneration &+= 1
         axFullscreenCache.removeAll()
         axFullscreenPendingKeys.removeAll()
         DockWindowSpaceReserver.shared.invalidatePendingAdjustments()
         HoverBubbleController.shared.hide()
+        WindowPreviewController.shared.dismiss(animated: false)
+        WindowPreviewController.shared.clearCache()
         cancelAllPendingTransitions()
         refreshAll(forceLayout: true)
     }
 
+    @MainActor
+    func syncLaunchBounceAnimations() {
+        for panel in panelsByScreenKey.values {
+            panel.syncLaunchBounceAnimations()
+        }
+    }
+
+    @MainActor
+    @objc private func handleWillLaunchApplication(_ note: Notification) {
+        guard !isScreensAsleep,
+              DockSettings.shared.animateOpeningApplications,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app.processIdentifier > 0,
+              app.activationPolicy == .regular,
+              !app.isFinishedLaunching,
+              !app.isTerminated,
+              let appURL = app.bundleURL else {
+            return
+        }
+        let matchesRevealed = panelsByScreenKey.values.contains { panel in
+            panel.isRevealed && panel.containsApplicationTile(bundleID: app.bundleIdentifier, url: appURL)
+        }
+        guard matchesRevealed else { return }
+        DockLaunchBounceCoordinator.shared.beginLaunch(
+            bundleID: app.bundleIdentifier,
+            url: appURL,
+            initialPID: app.processIdentifier
+        )
+    }
+
+    @MainActor
+    @objc private func handleAccessibilityDisplayOptionsChanged() {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            DockLaunchBounceCoordinator.shared.stopAll()
+            // Always resync panels even if coordinator was already empty so in-flight 140 ms
+            // settle or tap animations are cancelled immediately when Reduce Motion turns on.
+            syncLaunchBounceAnimations()
+        } else {
+            syncLaunchBounceAnimations()
+        }
+    }
+
+    @MainActor
     @objc private func handleActiveSpaceDidChange() {
         axFullscreenGeneration &+= 1
         axFullscreenCache.removeAll()
         axFullscreenPendingKeys.removeAll()
-        handleWorkspaceEvent()
+        WindowPreviewController.shared.dismiss(animated: false)
+        handleWorkspaceEvent(nil)
     }
 
-    @objc private func handleWorkspaceEvent() {
+    @MainActor
+    @objc private func handleWorkspaceEvent(_ note: Notification?) {
+        if let note,
+           let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+           (note.name == NSWorkspace.didLaunchApplicationNotification
+            || note.name == NSWorkspace.didActivateApplicationNotification
+            || note.name == NSWorkspace.didTerminateApplicationNotification) {
+            let isTerminated = (note.name == NSWorkspace.didTerminateApplicationNotification) || app.isTerminated
+            let isFinished = (note.name == NSWorkspace.didLaunchApplicationNotification) || app.isFinishedLaunching
+            let isActive = (note.name == NSWorkspace.didActivateApplicationNotification) || app.isActive
+            DockLaunchBounceCoordinator.shared.handleWorkspaceAppEvent(
+                pid: app.processIdentifier,
+                bundleID: app.bundleIdentifier,
+                url: app.bundleURL,
+                launchDate: app.launchDate,
+                isFinishedLaunching: isFinished,
+                isActive: isActive,
+                isTerminated: isTerminated
+            )
+        }
         workspaceDebounceWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             DockBadgeReader.shared.refreshIfNeeded()
@@ -276,13 +357,18 @@ final class MultiScreenController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.04, execute: work)
     }
 
+    @MainActor
     @objc private func handleScreensDidSleep() {
         isScreensAsleep = true
+        DockLaunchBounceCoordinator.shared.stopAll()
+        WindowPreviewController.shared.setSuspended(true)
         syncMouseMonitors(shouldListen: false)
     }
 
+    @MainActor
     @objc private func handleScreensDidWake() {
         isScreensAsleep = false
+        WindowPreviewController.shared.setSuspended(false)
         clockTick()
         DockBadgeReader.shared.refreshIfNeeded(force: true)
         refreshAll(forceLayout: true)
@@ -337,14 +423,47 @@ final class MultiScreenController {
     private func periodicTick() {
         guard !isScreensAsleep else { return }
 
+        MainActor.assumeIsolated {
+            if DockLaunchBounceCoordinator.shared.hasActiveBounces {
+                let snapshots: [DockLaunchBounceMath.RunningAppSnapshot] = NSWorkspace.shared.runningApplications.map { app in
+                    DockLaunchBounceMath.RunningAppSnapshot(
+                        pid: app.processIdentifier,
+                        bundleID: app.bundleIdentifier,
+                        bundleURL: app.bundleURL,
+                        launchDate: app.launchDate,
+                        isFinishedLaunching: app.isFinishedLaunching,
+                        isActive: app.isActive,
+                        isTerminated: app.isTerminated
+                    )
+                }
+                DockLaunchBounceCoordinator.shared.pruneFinishedUsingSnapshots(snapshots)
+            }
+        }
+
         let settings = DockSettings.shared
         let screens = NSScreen.screens
         let hasAnyEnabledScreen = screens.contains { settings.isScreenEnabled($0) }
 
+        let currentAXTrusted = LiveAppMenuIntrospector.isAccessibilityTrusted
+        if currentAXTrusted != lastKnownAccessibilityTrusted {
+            lastKnownAccessibilityTrusted = currentAXTrusted
+            if currentAXTrusted {
+                DockBadgeReader.shared.refreshIfNeeded(force: true)
+            } else {
+                DockBadgeReader.shared.clear()
+            }
+            PreferencesWindowController.shared.refreshIfVisible()
+            refreshAll(forceLayout: false)
+            return
+        }
+
         let plistChanged = hasAnyEnabledScreen && DockModelReader.shared.checkPlistChangedAndReloadIfNeeded()
         let sig = computeNativeInsetsSignature()
-        if plistChanged || sig != lastNativeInsetsSignature {
+        let runningSig = hasAnyEnabledScreen ? DockModelReader.shared.liveRegularAppsSignature() : ""
+        if plistChanged || sig != lastNativeInsetsSignature || (hasAnyEnabledScreen && runningSig != lastRunningAppsSignature) {
             lastNativeInsetsSignature = sig
+            lastRunningAppsSignature = runningSig
+            DockBadgeReader.shared.refreshIfNeeded()
             refreshAll(forceLayout: plistChanged)
             return
         }
@@ -727,11 +846,11 @@ final class MultiScreenController {
                 }
             } else {
                 updateHintVisibility(for: screen, key: key, dockRevealed: panel.isRevealed)
-                let inKeepAlive = panel.keepAliveZone(on: screen).contains(mousePos)
+                let inKeepAlive = panel.isPointerInsideKeepAlive(at: mousePos, on: screen)
                 let inTrigger = panel.triggerZone(on: screen, hasScreenBelow: plan.hasBelow).contains(mousePos)
 
                 if panel.isRevealed {
-                    if !inKeepAlive && !panel.hasActivePopup {
+                    if !inKeepAlive {
                         scheduleHideIfNeeded(for: key, screen: screen, panel: panel)
                     }
                 } else if inTrigger {
@@ -763,6 +882,8 @@ final class MultiScreenController {
         triggerWindowSpaceReservationIfNeeded(screens: screens)
         PreferencesWindowController.shared.refreshIfVisible()
         lastNativeInsetsSignature = computeNativeInsetsSignature()
+        lastRunningAppsSignature = hasAnyEnabledScreen ? DockModelReader.shared.liveRegularAppsSignature() : ""
+        lastKnownAccessibilityTrusted = LiveAppMenuIntrospector.isAccessibilityTrusted
     }
 
     // MARK: - Real-Time Auto-Hide State Machine
@@ -784,7 +905,7 @@ final class MultiScreenController {
                 revealWorkItems[key]?.cancel()
                 revealWorkItems.removeValue(forKey: key)
 
-                let insideKeepAlive = panel.keepAliveZone(on: screen).contains(mousePos) || panel.hasActivePopup
+                let insideKeepAlive = panel.isPointerInsideKeepAlive(at: mousePos, on: screen)
                 if insideKeepAlive {
                     if let pendingHide = hideWorkItems[key] {
                         pendingHide.cancel()
@@ -845,7 +966,7 @@ final class MultiScreenController {
             guard self.isScreenAutoHiding(key: key) else { return }
 
             let currentMouse = NSEvent.mouseLocation
-            if panel.keepAliveZone(on: screen).contains(currentMouse) || panel.hasActivePopup {
+            if panel.isPointerInsideKeepAlive(at: currentMouse, on: screen) {
                 return
             }
 

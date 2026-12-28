@@ -1,4 +1,5 @@
 import Cocoa
+import Darwin
 
 enum DockStackSortOrder: Int, Equatable {
     case name = 1
@@ -235,6 +236,8 @@ struct DockItem: Equatable {
     let isRunning: Bool
     let isFrontmost: Bool
     let badgeLabel: String?
+    let runningAppPID: pid_t?
+    let runningAppLaunchDate: Date?
 
     init(
         id: String,
@@ -243,7 +246,9 @@ struct DockItem: Equatable {
         icon: NSImage,
         isRunning: Bool,
         isFrontmost: Bool,
-        badgeLabel: String? = nil
+        badgeLabel: String? = nil,
+        runningAppPID: pid_t? = nil,
+        runningAppLaunchDate: Date? = nil
     ) {
         self.id = id
         self.label = label
@@ -252,6 +257,8 @@ struct DockItem: Equatable {
         self.isRunning = isRunning
         self.isFrontmost = isFrontmost
         self.badgeLabel = badgeLabel
+        self.runningAppPID = runningAppPID
+        self.runningAppLaunchDate = runningAppLaunchDate
     }
 
     static func == (lhs: DockItem, rhs: DockItem) -> Bool {
@@ -260,7 +267,9 @@ struct DockItem: Equatable {
         lhs.kind == rhs.kind &&
         lhs.isRunning == rhs.isRunning &&
         lhs.isFrontmost == rhs.isFrontmost &&
-        lhs.badgeLabel == rhs.badgeLabel
+        lhs.badgeLabel == rhs.badgeLabel &&
+        lhs.runningAppPID == rhs.runningAppPID &&
+        lhs.runningAppLaunchDate == rhs.runningAppLaunchDate
     }
 }
 
@@ -328,6 +337,38 @@ enum AppInstanceMatcher {
             targetURL: targetURL,
             indexedCandidates: indexCandidates(candidates)
         )
+    }
+}
+
+enum ProcessLivenessEvaluator {
+    enum KernelProbeResult: Equatable {
+        case alive(isZombie: Bool, startTimeEpoch: TimeInterval?)
+        case notFound
+        case permissionDenied
+    }
+
+    /// Pure, deterministic liveness verdict combining NSRunningApplication flags, kernel process
+    /// state (`SZOMB` zombie rejection), and PID reuse detection (`procStart > launchDate + 30s`).
+    static func isLiveProcess(
+        pid: pid_t,
+        isTerminated: Bool,
+        launchDateEpoch: TimeInterval?,
+        kernelProbe: KernelProbeResult
+    ) -> Bool {
+        guard pid > 0, !isTerminated else { return false }
+        switch kernelProbe {
+        case .notFound:
+            return false
+        case .permissionDenied:
+            // Inside App Sandbox where sysctl / kill(pid, 0) may return EPERM, trust non-terminated state.
+            return true
+        case .alive(let isZombie, let startTimeEpoch):
+            if isZombie { return false }
+            if let launch = launchDateEpoch, let start = startTimeEpoch, (start - launch) > 30.0 {
+                return false
+            }
+            return true
+        }
     }
 }
 
@@ -633,12 +674,201 @@ final class DockModelReader {
         }
     }
 
+    static func probeKernelProcess(_ pid: pid_t) -> ProcessLivenessEvaluator.KernelProbeResult {
+        guard pid > 0 else { return .notFound }
+        if !DockSettings.effectiveIsSandboxed && !DockSettings.effectiveIsAppStoreBuild {
+            var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+            var info = kinfo_proc()
+            var size = MemoryLayout<kinfo_proc>.stride
+            let rc = Darwin.sysctl(&mib, u_int(mib.count), &info, &size, nil, 0)
+            if rc == 0 && size >= MemoryLayout<kinfo_proc>.size {
+                let isZombie = (info.kp_proc.p_stat == Int8(SZOMB))
+                let startSec = TimeInterval(info.kp_proc.p_starttime.tv_sec)
+                    + TimeInterval(info.kp_proc.p_starttime.tv_usec) / 1_000_000.0
+                return .alive(isZombie: isZombie, startTimeEpoch: startSec > 0 ? startSec : nil)
+            }
+        }
+        // Fallback (also safe inside App Sandbox): kill(pid, 0) distinguishes live/EPERM vs ESRCH.
+        if Darwin.kill(pid, 0) == 0 {
+            return .alive(isZombie: false, startTimeEpoch: nil)
+        }
+        if errno == EPERM {
+            return .permissionDenied
+        }
+        return .notFound
+    }
+
+    /// Verifies that an `NSRunningApplication` still corresponds to an active, non-zombie kernel
+    /// process. Prevents stale LaunchServices entries from raw/Wine executables (`wine64-preloader`,
+    /// `SIGKILL`, or `TransformProcessType`) from lingering on secondary Docks after exit.
+    static func isLiveRunningApplication(_ app: NSRunningApplication) -> Bool {
+        let pid = app.processIdentifier
+        guard pid > 0, !app.isTerminated else { return false }
+        if let fresh = NSRunningApplication(processIdentifier: pid), fresh.isTerminated {
+            return false
+        }
+        let probe = probeKernelProcess(pid)
+        return ProcessLivenessEvaluator.isLiveProcess(
+            pid: pid,
+            isTerminated: app.isTerminated,
+            launchDateEpoch: app.launchDate?.timeIntervalSince1970,
+            kernelProbe: probe
+        )
+    }
+
+    /// Lightweight signature of currently live `.regular` applications for periodic reconciliation
+    /// in `alwaysVisible` mode when non-Cocoa processes (e.g. Wine) exit or change activation policy
+    /// without delivering `NSWorkspace.didTerminateApplicationNotification`.
+    func liveRegularAppsSignature() -> String {
+        let workspace = NSWorkspace.shared
+        let frontPID = workspace.frontmostApplication?.processIdentifier ?? 0
+        let entries = workspace.runningApplications
+            .compactMap { app -> (pid: pid_t, entry: String)? in
+                guard Self.isLiveRunningApplication(app) else { return nil }
+                let freshPolicy = NSRunningApplication(processIdentifier: app.processIdentifier)?.activationPolicy
+                    ?? app.activationPolicy
+                guard freshPolicy == .regular else { return nil }
+                let pid = app.processIdentifier
+                let path = app.bundleURL?.path ?? ""
+                return (pid, "\(pid):\(app.isHidden ? 1 : 0):\(path)")
+            }
+            .sorted { $0.pid < $1.pid }
+            .map(\.entry)
+            .joined(separator: "|")
+        return "\(frontPID)#\(entries)"
+    }
+
+    /// Resolves the exact running process associated with `item`, honoring its captured `runningAppPID`
+    /// and `runningAppLaunchDate` first so two concurrent instances of the same `.app` bundle stay distinct
+    /// (and running tiles skip redundant filesystem symlink walks on the main thread).
+    static func resolveRunningApplication(for item: DockItem) -> NSRunningApplication? {
+        switch item.kind {
+        case .finder:
+            if let pid = item.runningAppPID,
+               let byPID = NSRunningApplication(processIdentifier: pid),
+               isLiveRunningApplication(byPID),
+               byPID.bundleIdentifier == "com.apple.finder",
+               byPID.launchDate == item.runningAppLaunchDate {
+                return byPID
+            }
+            return NSWorkspace.shared.runningApplications
+                .first(where: { $0.bundleIdentifier == "com.apple.finder" && isLiveRunningApplication($0) })
+
+        case .application(let bundleID, let url):
+            if let pid = item.runningAppPID {
+                if let byPID = NSRunningApplication(processIdentifier: pid),
+                   isLiveRunningApplication(byPID),
+                   byPID.bundleIdentifier == bundleID,
+                   byPID.launchDate == item.runningAppLaunchDate {
+                    return byPID
+                }
+                // For explicit unpinned per-instance tiles (`running-<pid>-...`), never cross-bind to
+                // a different running instance if this specific process has already terminated.
+                if item.id.hasPrefix("running-") {
+                    return nil
+                }
+            }
+            return findRunningApplication(bundleID: bundleID, url: url)
+
+        case .directoryOrFile, .trash, .separator, .spacer:
+            return nil
+        }
+    }
+
+    enum InstanceResolution: Equatable, Sendable {
+        case unavailable
+        case unique
+        case ambiguous
+    }
+
+    struct IdentitySnapshot: Equatable, Sendable {
+        let pid: pid_t
+        let bundleID: String?
+        let normalizedPath: String?
+        let launchDate: Date?
+        let isLive: Bool
+    }
+
+    /// Pure, unit-testable tri-state classifier distinguishing whether a previously selected running app
+    /// instance is still alive and uniquely addressable by LaunchServices (`.unique`), collides with another
+    /// live process at the exact same bundle path (`.ambiguous`), or disappeared / had its PID recycled (`.unavailable`).
+    static func classifyInstanceResolution(
+        targetPID: pid_t,
+        targetBundleID: String?,
+        targetNormalizedPath: String?,
+        targetLaunchDate: Date?,
+        candidates: [IdentitySnapshot]
+    ) -> InstanceResolution {
+        guard targetPID > 0 else { return .unavailable }
+        guard let matchedTarget = candidates.first(where: { cand in
+            cand.isLive
+                && cand.pid == targetPID
+                && cand.bundleID == targetBundleID
+                && cand.launchDate == targetLaunchDate
+        }) else {
+            return .unavailable
+        }
+        let effectivePath = matchedTarget.normalizedPath ?? targetNormalizedPath
+        if let path = effectivePath, !path.isEmpty {
+            let samePathCount = candidates.filter { $0.isLive && $0.normalizedPath == path }.count
+            return (samePathCount > 1) ? .ambiguous : .unique
+        }
+        if let bid = targetBundleID, !bid.isEmpty {
+            let sameBidWithoutPath = candidates.filter { $0.isLive && $0.bundleID == bid && $0.normalizedPath == nil }.count
+            return (sameBidWithoutPath > 1) ? .ambiguous : .unique
+        }
+        return .unique
+    }
+
+    /// Resolves tri-state live instance state without performing redundant symlink traversals on unrelated apps
+    /// (only resolves symlinks for candidates matching `app`'s bundle ID or bundle filename).
+    static func resolveInstanceState(
+        for app: NSRunningApplication,
+        expectedLaunchDate: Date?,
+        among apps: [NSRunningApplication] = NSWorkspace.shared.runningApplications
+    ) -> InstanceResolution {
+        let targetPID = app.processIdentifier
+        guard targetPID > 0, !app.isTerminated, app.launchDate == expectedLaunchDate else {
+            return .unavailable
+        }
+        let targetBid = app.bundleIdentifier
+        let targetURL = app.bundleURL
+        let targetName = targetURL?.lastPathComponent
+        let targetNormPath = targetURL.map { AppInstanceMatcher.normalizedPath($0) }
+
+        let relevant = apps.filter { cand in
+            if cand.processIdentifier == targetPID { return true }
+            if let bid = targetBid, !bid.isEmpty, cand.bundleIdentifier == bid { return true }
+            if let name = targetName, cand.bundleURL?.lastPathComponent == name { return true }
+            return false
+        }
+
+        let snapshots: [IdentitySnapshot] = relevant.map { cand in
+            let live = isLiveRunningApplication(cand)
+            let normPath = live ? cand.bundleURL.map { AppInstanceMatcher.normalizedPath($0) } : nil
+            return IdentitySnapshot(
+                pid: cand.processIdentifier,
+                bundleID: cand.bundleIdentifier,
+                normalizedPath: normPath,
+                launchDate: cand.launchDate,
+                isLive: live
+            )
+        }
+        return classifyInstanceResolution(
+            targetPID: targetPID,
+            targetBundleID: targetBid,
+            targetNormalizedPath: targetNormPath,
+            targetLaunchDate: expectedLaunchDate,
+            candidates: snapshots
+        )
+    }
+
     static func findRunningApplication(
         bundleID: String?,
         url: URL,
         among apps: [NSRunningApplication] = NSWorkspace.shared.runningApplications
     ) -> NSRunningApplication? {
-        let live = apps.filter { !$0.isTerminated }
+        let live = apps.filter { isLiveRunningApplication($0) }
         let pairs = live.map { (bundleID: $0.bundleIdentifier, bundleURL: $0.bundleURL) }
         guard let idx = AppInstanceMatcher.preferredIndex(
             targetBundleID: bundleID,
@@ -652,7 +882,7 @@ final class DockModelReader {
 
     func buildItems(includeUnpinnedRunning: Bool, badgeSnapshot: DockBadgeSnapshot = .empty) -> [DockItem] {
         let workspace = NSWorkspace.shared
-        let runningApps = workspace.runningApplications.filter { !$0.isTerminated }
+        let runningApps = workspace.runningApplications.filter { Self.isLiveRunningApplication($0) }
         let indexedRunning = AppInstanceMatcher.indexCandidates(
             runningApps.map { (bundleID: $0.bundleIdentifier, bundleURL: $0.bundleURL) }
         )
@@ -665,7 +895,8 @@ final class DockModelReader {
         // 1. Finder (siempre primero en macOS)
         let finderBundleID = "com.apple.finder"
         let finderURL = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")
-        if let finderApp = runningApps.first(where: { $0.bundleIdentifier == finderBundleID }) {
+        let finderApp = runningApps.first(where: { $0.bundleIdentifier == finderBundleID })
+        if let finderApp {
             claimedPIDs.insert(finderApp.processIdentifier)
         }
         items.append(DockItem(
@@ -675,7 +906,9 @@ final class DockModelReader {
             icon: iconForFile(finderURL.path),
             isRunning: true,
             isFrontmost: frontmostBundleID == finderBundleID,
-            badgeLabel: DockBadgeMatcher.badgeLabel(for: .finder, label: L10n.finderLabel, in: badgeSnapshot)
+            badgeLabel: DockBadgeMatcher.badgeLabel(for: .finder, label: L10n.finderLabel, in: badgeSnapshot),
+            runningAppPID: finderApp?.processIdentifier,
+            runningAppLaunchDate: finderApp?.launchDate
         ))
 
         // 2. Apps ancladas en com.apple.dock (persistent-apps)
@@ -714,7 +947,9 @@ final class DockModelReader {
                     icon: iconForFile(url.path),
                     isRunning: running,
                     isFrontmost: front,
-                    badgeLabel: DockBadgeMatcher.badgeLabel(for: appKind, label: label, in: badgeSnapshot)
+                    badgeLabel: DockBadgeMatcher.badgeLabel(for: appKind, label: label, in: badgeSnapshot),
+                    runningAppPID: matchedApp?.processIdentifier,
+                    runningAppLaunchDate: matchedApp?.launchDate
                 ))
             }
         }
@@ -724,7 +959,9 @@ final class DockModelReader {
             let ownBundleID = Bundle.main.bundleIdentifier ?? DockSettings.bundleIdentifier
             var extraItems: [DockItem] = []
             for app in runningApps {
-                guard app.activationPolicy == .regular else { continue }
+                let effectivePolicy = NSRunningApplication(processIdentifier: app.processIdentifier)?.activationPolicy
+                    ?? app.activationPolicy
+                guard effectivePolicy == .regular else { continue }
                 if claimedPIDs.contains(app.processIdentifier) { continue }
                 let bid = app.bundleIdentifier
                 if bid == ownBundleID || bid == "com.apple.dock" || bid == finderBundleID { continue }
@@ -744,7 +981,9 @@ final class DockModelReader {
                     icon: icon,
                     isRunning: true,
                     isFrontmost: front,
-                    badgeLabel: DockBadgeMatcher.badgeLabel(for: appKind, label: name, in: badgeSnapshot)
+                    badgeLabel: DockBadgeMatcher.badgeLabel(for: appKind, label: name, in: badgeSnapshot),
+                    runningAppPID: app.processIdentifier,
+                    runningAppLaunchDate: app.launchDate
                 ))
             }
 

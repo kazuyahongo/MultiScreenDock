@@ -327,6 +327,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hoverItem.state = settings.hoverMagnification ? .on : .off
         menu.addItem(hoverItem)
 
+        let animateOpeningItem = NSMenuItem(
+            title: L10n.animateOpeningApplications,
+            action: #selector(toggleAnimateOpeningApplications),
+            keyEquivalent: ""
+        )
+        animateOpeningItem.target = self
+        animateOpeningItem.state = settings.animateOpeningApplications ? .on : .off
+        menu.addItem(animateOpeningItem)
+
         let unpinnedItem = NSMenuItem(
             title: L10n.showUnpinnedApps,
             action: #selector(toggleShowUnpinned),
@@ -345,6 +354,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             badgesItem.target = self
             badgesItem.state = (settings.showNotificationBadges && LiveAppMenuIntrospector.isAccessibilityTrusted) ? .on : .off
             menu.addItem(badgesItem)
+
+            let previewsItem = NSMenuItem(
+                title: L10n.showWindowPreviewsOnHover,
+                action: #selector(toggleShowWindowPreviewsOnHover),
+                keyEquivalent: ""
+            )
+            previewsItem.target = self
+            previewsItem.state = settings.showWindowPreviewsOnHover ? .on : .off
+            menu.addItem(previewsItem)
         }
 
         menu.addItem(.separator())
@@ -437,6 +455,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stItem.state = (settings.folderStackStyle == pref) ? .on : .off
             stackStyleSubmenu.addItem(stItem)
         }
+        stackStyleSubmenu.addItem(.separator())
+        let hoverStackItem = NSMenuItem(title: L10n.stackHoverOpensRoot, action: #selector(toggleHoverOpensFolderStacks), keyEquivalent: "")
+        hoverStackItem.target = self
+        hoverStackItem.state = settings.hoverOpensFolderStacks ? .on : .off
+        stackStyleSubmenu.addItem(hoverStackItem)
         let stackStyleParent = NSMenuItem(title: L10n.stackStyleMenu, action: nil, keyEquivalent: "")
         stackStyleParent.submenu = stackStyleSubmenu
         menu.addItem(stackStyleParent)
@@ -610,7 +633,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let newValue = !DockSettings.shared.reserveDockSpaceForWindows
         DockSettings.shared.reserveDockSpaceForWindows = newValue
         if newValue && !LiveAppMenuIntrospector.isAccessibilityTrusted {
-            LiveAppMenuIntrospector.promptForAccessibilityTrust()
+            LiveAppMenuIntrospector.promptForAccessibilityTrust(featureName: L10n.reserveDockSpaceForWindows)
         }
     }
 
@@ -658,6 +681,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DockSettings.shared.hoverMagnification.toggle()
     }
 
+    @objc private func toggleAnimateOpeningApplications() {
+        DockSettings.shared.animateOpeningApplications.toggle()
+    }
+
     @objc private func toggleShowUnpinned() {
         DockSettings.shared.showRunningUnpinned.toggle()
     }
@@ -670,10 +697,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             DockSettings.shared.showNotificationBadges = true
             if !LiveAppMenuIntrospector.isAccessibilityTrusted {
-                LiveAppMenuIntrospector.promptForAccessibilityTrust()
+                LiveAppMenuIntrospector.promptForAccessibilityTrust(featureName: L10n.showNotificationBadges)
             } else {
                 DockBadgeReader.shared.refreshIfNeeded(force: true)
             }
+        }
+    }
+
+    @MainActor
+    @objc private func toggleShowWindowPreviewsOnHover() {
+        let next = !DockSettings.shared.showWindowPreviewsOnHover
+        DockSettings.shared.showWindowPreviewsOnHover = next
+        if next {
+            WindowPreviewController.shared.requestPermissionsIfNeeded()
+        } else {
+            WindowPreviewController.shared.dismiss(animated: false)
+            WindowPreviewController.shared.clearCache()
         }
     }
 
@@ -692,6 +731,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
            let pref = FolderStackStylePreference(rawValue: raw) {
             DockSettings.shared.folderStackStyle = pref
         }
+    }
+
+    @objc private func toggleHoverOpensFolderStacks() {
+        DockSettings.shared.hoverOpensFolderStacks.toggle()
     }
 
     @objc private func selectAppearanceMode(_ sender: NSMenuItem) {

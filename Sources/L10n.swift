@@ -313,6 +313,19 @@ enum L10n {
         )
     }
 
+    static var animateOpeningApplications: String {
+        tr(
+            en: "Animate opening applications",
+            es: "Animar apertura de aplicaciones",
+            fr: "Animer l’ouverture des applications",
+            de: "Öffnen von Programmen animieren",
+            pt: "Animar abertura de aplicativos",
+            it: "Anima l’apertura delle applicazioni",
+            ja: "起動中のアプリケーションをアニメーション表示",
+            zh: "动画显示打开的应用程序"
+        )
+    }
+
     static var showUnpinnedApps: String {
         tr(
             en: "Show running unpinned apps",
@@ -1352,6 +1365,19 @@ enum L10n {
         )
     }
 
+    static var stackHoverOpensRoot: String {
+        tr(
+            en: "Open folder stacks on hover",
+            es: "Abrir pilas de carpetas al pasar el cursor",
+            fr: "Ouvrir les piles de dossiers au survol",
+            de: "Ordnerstapel beim Überfahren öffnen",
+            pt: "Abrir pilhas de pastas ao passar o cursor",
+            it: "Apri le pile di cartelle al passaggio del mouse",
+            ja: "ホバーでフォルダスタックを開く",
+            zh: "悬停时自动展开文件夹叠放"
+        )
+    }
+
     static func stackMoreInFinder(_ count: Int) -> String {
         tr(
             en: "\(count) More in Finder…",
@@ -1624,6 +1650,153 @@ enum L10n {
             it: "\(badge) notifiche",
             ja: "\(badge) 件の通知",
             zh: "\(badge) 条通知"
+        )
+    }
+
+    // MARK: - Dock Window Previews on Hover (Issue #14 · v1.12.0)
+
+    static var showWindowPreviewsOnHover: String {
+        tr(
+            en: "Show Window Previews on Hover",
+            es: "Mostrar vista previa de ventanas al pasar el cursor",
+            fr: "Afficher l’aperçu des fenêtres au survol",
+            de: "Fenstervorschau beim Überfahren anzeigen",
+            pt: "Mostrar pré-visualização de janelas ao passar o cursor",
+            it: "Mostra anteprima delle finestre al passaggio",
+            ja: "ホバーでウィンドウプレビューを表示",
+            zh: "悬停时显示窗口预览"
+        )
+    }
+
+    static var windowPreviewMinimizedBadge: String {
+        tr(
+            en: "Minimized",
+            es: "Minimizada",
+            fr: "Réduite",
+            de: "Minimiert",
+            pt: "Minimizada",
+            it: "Ridotta a icona",
+            ja: "最小化",
+            zh: "已最小化"
+        )
+    }
+
+    static func windowPreviewDisplayBadge(_ index: Int) -> String {
+        tr(
+            en: "Display \(index)",
+            es: "Pantalla \(index)",
+            fr: "Écran \(index)",
+            de: "Monitor \(index)",
+            pt: "Tela \(index)",
+            it: "Schermo \(index)",
+            ja: "ディスプレイ \(index)",
+            zh: "显示器 \(index)"
+        )
+    }
+
+    static var windowPreviewCloseAction: String {
+        tr(
+            en: "Close Window",
+            es: "Cerrar ventana",
+            fr: "Fermer la fenêtre",
+            de: "Fenster schließen",
+            pt: "Fechar janela",
+            it: "Chiudi finestra",
+            ja: "ウィンドウを閉じる",
+            zh: "关闭窗口"
+        )
+    }
+
+    static var windowPreviewMinimizeAction: String {
+        tr(
+            en: "Minimize / Restore Window",
+            es: "Minimizar / Restaurar ventana",
+            fr: "Réduire / Restaurer la fenêtre",
+            de: "Fenster minimieren / wiederherstellen",
+            pt: "Minimizar / Restaurar janela",
+            it: "Riduci / Ripristina finestra",
+            ja: "ウィンドウを最小化 / 復元",
+            zh: "最小化 / 恢复窗口"
+        )
+    }
+
+    static var windowPreviewEnableThumbnailsHint: String {
+        tr(
+            en: "Enable live thumbnails (Screen Recording)…",
+            es: "Activar miniaturas en vivo (Grabación de pantalla)…",
+            fr: "Activer les vignettes en direct (Enregistrement de l’écran)…",
+            de: "Live-Vorschauen aktivieren (Bildschirmaufnahme)…",
+            pt: "Ativar miniaturas ao vivo (Gravação de Tela)…",
+            it: "Attiva miniature live (Registrazione schermo)…",
+            ja: "ライブサムネイルを有効化（画面収録）…",
+            zh: "启用实时缩略图（屏幕录制）…"
+        )
+    }
+
+    static var windowPreviewEnableAccessibilityHint: String {
+        tr(
+            en: "Enable Accessibility to focus individual windows…",
+            es: "Activar Accesibilidad para enfocar cada ventana…",
+            fr: "Activer Accessibilité pour cibler chaque fenêtre…",
+            de: "Bedienungshilfen aktivieren, um einzelne Fenster zu fokussieren…",
+            pt: "Ativar Acessibilidade para focar cada janela…",
+            it: "Attiva Accessibilità per mettere a fuoco singole finestre…",
+            ja: "個別ウィンドウにフォーカスするにはアクセシビリティを有効化…",
+            zh: "启用辅助功能以聚焦单个窗口…"
+        )
+    }
+
+    // MARK: - Accessibility Permission Guidance (Issue #15 · v1.12.1)
+
+    static var accessibilityRequiredTitle: String {
+        tr(
+            en: "Accessibility Permission Required",
+            es: "Se requiere permiso de Accesibilidad",
+            fr: "Autorisation d’Accessibilité requise",
+            de: "Bedienungshilfen-Berechtigung erforderlich",
+            pt: "Permissão de Acessibilidade necessária",
+            it: "Autorizzazione Accessibilità richiesta",
+            ja: "アクセシビリティ権限が必要です",
+            zh: "需要辅助功能权限"
+        )
+    }
+
+    static func accessibilityRequiredMessage(_ featureName: String) -> String {
+        tr(
+            en: "To use \"\(featureName)\", enable MultiScreenDock in System Settings → Privacy & Security → Accessibility.\n\nIf MultiScreenDock is already listed (for example after an update), toggle it off and back on, or remove and re-add it. Once granted, this option activates automatically.",
+            es: "Para usar «\(featureName)», activa MultiScreenDock en Ajustes del Sistema → Privacidad y seguridad → Accesibilidad.\n\nSi MultiScreenDock ya aparece en la lista (por ejemplo tras una actualización), desactívalo y vuelve a activarlo, o bórralo y añádelo de nuevo. Al concederlo, esta opción se activará automáticamente.",
+            fr: "Pour utiliser « \(featureName) », activez MultiScreenDock dans Réglages Système → Confidentialité et sécurité → Accessibilité.\n\nSi MultiScreenDock figure déjà dans la liste (par exemple après une mise à jour), désactivez-le puis réactivez-le. Une fois accordée, l’option s’activera automatiquement.",
+            de: "Um „\(featureName)“ zu nutzen, aktiviere MultiScreenDock unter Systemeinstellungen → Datenschutz & Sicherheit → Bedienungshilfen.\n\nFalls MultiScreenDock bereits aufgeführt ist (z. B. nach einem Update), schalte es kurz aus und wieder ein. Danach wird die Option automatisch aktiviert.",
+            pt: "Para usar «\(featureName)», ative o MultiScreenDock em Ajustes do Sistema → Privacidade e Segurança → Acessibilidade.\n\nSe o MultiScreenDock já estiver na lista (por exemplo após uma atualização), desative e ative novamente. Assim que concedida, esta opção será ativada automaticamente.",
+            it: "Per usare «\(featureName)», abilita MultiScreenDock in Impostazioni di Sistema → Privacy e sicurezza → Accessibilità.\n\nSe MultiScreenDock è già presente nell’elenco (ad esempio dopo un aggiornamento), disattivalo e riattivalo. Una volta concessa, l’opzione si attiverà automaticamente.",
+            ja: "「\(featureName)」を使用するには、システム設定 → プライバシーとセキュリティ → アクセシビリティで MultiScreenDock を有効にしてください。\n\nアップデート後など既に一覧にある場合は、一度オフにしてからオンに戻してください。許可されると自動的に有効になります。",
+            zh: "要使用“\(featureName)”，请在系统设置 → 隐私与安全性 → 辅助功能中启用 MultiScreenDock。\n\n如果列表中已存在 MultiScreenDock（例如更新后），请先关闭再重新开启。授权后此选项将自动启用。"
+        )
+    }
+
+    static var openAccessibilitySettings: String {
+        tr(
+            en: "Open Accessibility Settings",
+            es: "Abrir Ajustes de Accesibilidad",
+            fr: "Ouvrir les réglages d’Accessibilité",
+            de: "Bedienungshilfen öffnen",
+            pt: "Abrir Ajustes de Acessibilidade",
+            it: "Apri Impostazioni Accessibilità",
+            ja: "アクセシビリティ設定を開く",
+            zh: "打开辅助功能设置"
+        )
+    }
+
+    static var laterButton: String {
+        tr(
+            en: "Later",
+            es: "Más tarde",
+            fr: "Plus tard",
+            de: "Später",
+            pt: "Mais tarde",
+            it: "Più tardi",
+            ja: "あとで",
+            zh: "稍后"
         )
     }
 }
