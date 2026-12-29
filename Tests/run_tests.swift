@@ -4730,6 +4730,40 @@ func testV1140OpeningBounceAnimationAndSettings() {
            "All 8 languages must provide distinct translations for L10n.animateOpeningApplications")
 }
 
+func testTrashIconAppearanceVariants() {
+    let darkEmpty = DockModelReader.trashIconCandidates(isFull: false, isDark: true)
+    expect(darkEmpty.first?.hasSuffix("trashempty2@2x.png") == true,
+           "Dark empty Trash must prefer trashempty2@2x.png, got \(darkEmpty)")
+    expect(darkEmpty.contains { $0.hasSuffix("trashempty@2x.png") },
+           "Dark empty Trash must fall back to the light artwork")
+    let darkFull = DockModelReader.trashIconCandidates(isFull: true, isDark: true)
+    expect(darkFull.first?.hasSuffix("trashfull2@2x.png") == true,
+           "Dark full Trash must prefer trashfull2@2x.png, got \(darkFull)")
+    let lightEmpty = DockModelReader.trashIconCandidates(isFull: false, isDark: false)
+    expect(lightEmpty.first?.hasSuffix("trashempty@2x.png") == true,
+           "Light empty Trash must prefer trashempty@2x.png, got \(lightEmpty)")
+    expect(!lightEmpty.contains { $0.contains("trashempty2") },
+           "Light empty Trash must not use the dark artwork")
+    let lightFull = DockModelReader.trashIconCandidates(isFull: true, isDark: false)
+    expect(lightFull.first?.hasSuffix("trashfull@2x.png") == true,
+           "Light full Trash must prefer trashfull@2x.png, got \(lightFull)")
+
+    // A theme switch keeps the Trash kind unchanged but hands the tile a
+    // different icon object; the in-place update must still swap the image.
+    let lightIcon = NSImage(size: NSSize(width: 48, height: 48))
+    let darkIcon = NSImage(size: NSSize(width: 48, height: 48))
+    let tile = DockTileView(
+        item: DockItem(id: "trash", label: "Trash", kind: .trash(isFull: false),
+                       icon: lightIcon, isRunning: false, isFrontmost: false),
+        iconSize: 48
+    )
+    tile.update(item: DockItem(id: "trash", label: "Trash", kind: .trash(isFull: false),
+                               icon: darkIcon, isRunning: false, isFrontmost: false))
+    let shown = tile.subviews.compactMap { $0 as? NSImageView }.first?.image
+    expect(shown === darkIcon,
+           "Trash tile must swap its icon on appearance change even when kind is unchanged")
+}
+
 @main
 struct TestRunner {
     @MainActor
@@ -4767,6 +4801,7 @@ struct TestRunner {
         testV1122PreviewDeduplicationAndMinimizedThumbnails()
         testV1130AppSpecificRightClickContextMenu()
         testV1140OpeningBounceAnimationAndSettings()
+        testTrashIconAppearanceVariants()
 
         print("MultiScreenDock Tests: \(passedTests) passed, \(failedTests) failed.")
         if failedTests > 0 {

@@ -662,7 +662,12 @@ final class DockTileView: NSView {
         let oldKind = self.item.kind
         let oldBadge = self.item.badgeLabel
         self.item = newItem
-        if oldKind != newItem.kind {
+        // The Trash icon also changes with the effective appearance
+        // (light/dark artwork) while its kind stays the same, so swap the
+        // image whenever a Trash tile receives a different icon object.
+        let isTrash: Bool
+        if case .trash = newItem.kind { isTrash = true } else { isTrash = false }
+        if oldKind != newItem.kind || (isTrash && imageView.image !== newItem.icon) {
             cachedLaunchIdentity = Self.launchIdentity(for: newItem.kind)
             imageView.image = newItem.icon
         }

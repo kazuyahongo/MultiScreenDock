@@ -1076,15 +1076,32 @@ final class DockModelReader {
         return nonEmpty
     }
 
+    /// Dock.app ships a darker Trash variant with a "2" suffix
+    /// (trashempty2/trashfull2) that the native Dock uses in Dark Mode.
+    /// Prefer it when the effective Dock appearance is dark, falling back
+    /// to the light artwork if the dark variant is ever missing.
+    static func trashIconCandidates(isFull: Bool, isDark: Bool) -> [String] {
+        let dockRes = "/System/Library/CoreServices/Dock.app/Contents/Resources/"
+        let base = isFull ? "trashfull" : "trashempty"
+        let variant = isDark ? "2" : ""
+        var candidates = [
+            dockRes + "\(base)\(variant)@2x.png",
+            dockRes + "\(base)\(variant).png"
+        ]
+        if isDark {
+            candidates += [dockRes + "\(base)@2x.png", dockRes + "\(base).png"]
+        }
+        candidates.append("/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/\(isFull ? "FullTrashIcon" : "TrashIcon").icns")
+        return candidates
+    }
+
     private func trashIcon(isFull: Bool) -> NSImage {
-        let key = isFull ? "__trash_full__" : "__trash_empty__"
+        let isDark = DockSettings.shared.isEffectiveDarkAppearance()
+        let key = "__trash_\(isFull ? "full" : "empty")_\(isDark ? "dark" : "light")__"
         if let cached = iconCache[key] {
             return cached
         }
-        let dockRes = "/System/Library/CoreServices/Dock.app/Contents/Resources/"
-        let candidates = isFull
-            ? [dockRes + "trashfull@2x.png", dockRes + "trashfull.png", "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/FullTrashIcon.icns"]
-            : [dockRes + "trashempty@2x.png", dockRes + "trashempty.png", "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/TrashIcon.icns"]
+        let candidates = Self.trashIconCandidates(isFull: isFull, isDark: isDark)
 
         for p in candidates {
             if let img = NSImage(contentsOfFile: p) {
