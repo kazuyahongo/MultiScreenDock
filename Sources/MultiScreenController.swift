@@ -114,6 +114,15 @@ final class MultiScreenController {
     private var lastKnownAccessibilityTrusted: Bool = LiveAppMenuIntrospector.isAccessibilityTrusted
     private var lastMouseEvalTime: CFAbsoluteTime = 0
 
+    // Event-driven fast path for window space reservation: an AXObserver on
+    // the frontmost app so a maximize/zoom is clamped within tens of
+    // milliseconds instead of waiting for the 0.8 s periodic poll.
+    private var windowSpaceAXObserver: AXObserver?
+    private var windowSpaceAXAppElement: AXUIElement?
+    private var windowSpaceAXWindowElements: [AXUIElement] = []
+    private var windowSpaceObservedPID: pid_t = 0
+    private var windowSpaceAXDebounceWorkItem: DispatchWorkItem?
+
     private init() {}
 
     func start() {
@@ -383,6 +392,131 @@ final class MultiScreenController {
 
     @objc private func handleSystemAppearanceChange() {
         refreshAll(forceLayout: false)
+    }
+
+    // MARK: - Window space reservation AX fast path
+
+    private func handleWindowSpaceAXNotification() {
+        // Coalesce the burst of moved/resized notifications a zoom or tiling
+        // animation emits; 50 ms after the last one the frame has settled
+        // enough to clamp once, still far sooner than the 0.8 s poll.
+        windowSpaceAXDebounceWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.syncWindowSpaceAXObserver()
+            self.triggerWindowSpaceReservationIfNeeded(screens: NSScreen.screens)
+        }
+        windowSpaceAXDebounceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+    }
+
+    private func registerWindowSpaceAXNotifications(
+        on element: AXUIElement,
+        observer: AXObserver,
+        names: [String]
+    ) {
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        for name in names {
+            _ = AXObserverAddNotification(observer, element, name as CFString, refcon)
+        }
+    }
+
+    private func registerWindowSpaceAXWindows(observer: AXObserver, pid: pid_t) {
+        let appElement = AXUIElementCreateApplication(pid)
+        LiveAppMenuIntrospector.applyTimeout(appElement, seconds: 0.1)
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(
+            appElement, kAXWindowsAttribute as CFString, &windowsRef
+        ) == .success,
+              let windows = windowsRef as? [AXUIElement] else {
+            return
+        }
+        for window in windows
+        where !windowSpaceAXWindowElements.contains(where: { CFEqual($0, window) }) {
+            registerWindowSpaceAXNotifications(
+                on: window,
+                observer: observer,
+                names: [kAXWindowResizedNotification, kAXWindowMovedNotification]
+            )
+            windowSpaceAXWindowElements.append(window)
+        }
+    }
+
+    private func teardownWindowSpaceAXObserver() {
+        windowSpaceAXDebounceWorkItem?.cancel()
+        windowSpaceAXDebounceWorkItem = nil
+        if let observer = windowSpaceAXObserver {
+            CFRunLoopRemoveSource(
+                CFRunLoopGetMain(),
+                AXObserverGetRunLoopSource(observer),
+                .defaultMode
+            )
+        }
+        windowSpaceAXObserver = nil
+        windowSpaceAXAppElement = nil
+        windowSpaceAXWindowElements = []
+        windowSpaceObservedPID = 0
+    }
+
+    /// Keeps an AXObserver attached to the frontmost app while window space
+    /// reservation is active. Cheap to call repeatedly (refreshAll): it only
+    /// rebuilds when the frontmost app or the relevant settings change, and
+    /// otherwise just registers any newly created windows.
+    private func syncWindowSpaceAXObserver() {
+        let settings = DockSettings.shared
+        guard settings.visibilityMode == .alwaysVisible,
+              settings.reserveDockSpaceForWindows,
+              LiveAppMenuIntrospector.isAccessibilityTrusted,
+              let frontApp = NSWorkspace.shared.frontmostApplication,
+              frontApp.processIdentifier != ProcessInfo.processInfo.processIdentifier
+        else {
+            if windowSpaceAXObserver != nil {
+                teardownWindowSpaceAXObserver()
+            }
+            return
+        }
+
+        let pid = frontApp.processIdentifier
+        if windowSpaceObservedPID == pid, let observer = windowSpaceAXObserver {
+            registerWindowSpaceAXWindows(observer: observer, pid: pid)
+            return
+        }
+
+        teardownWindowSpaceAXObserver()
+        var observer: AXObserver?
+        guard AXObserverCreate(pid, { _, _, _, refcon in
+                  // MultiScreenController is a process-lifetime singleton, so
+                  // the unretained reference stays valid for every callback.
+                  guard let refcon else { return }
+                  let controller = Unmanaged<MultiScreenController>
+                      .fromOpaque(refcon).takeUnretainedValue()
+                  DispatchQueue.main.async {
+                      controller.handleWindowSpaceAXNotification()
+                  }
+              }, &observer) == .success,
+              let observer else {
+            return
+        }
+        let appElement = AXUIElementCreateApplication(pid)
+        registerWindowSpaceAXNotifications(
+            on: appElement,
+            observer: observer,
+            names: [
+                kAXWindowResizedNotification,
+                kAXWindowMovedNotification,
+                kAXFocusedWindowChangedNotification,
+                kAXWindowCreatedNotification
+            ]
+        )
+        CFRunLoopAddSource(
+            CFRunLoopGetMain(),
+            AXObserverGetRunLoopSource(observer),
+            .defaultMode
+        )
+        windowSpaceAXObserver = observer
+        windowSpaceAXAppElement = appElement
+        windowSpaceObservedPID = pid
+        registerWindowSpaceAXWindows(observer: observer, pid: pid)
     }
 
     private func triggerWindowSpaceReservationIfNeeded(screens: [NSScreen]) {
@@ -718,6 +852,7 @@ final class MultiScreenController {
     // MARK: - Main Layout & Visibility Refresh
 
     func refreshAll(forceLayout: Bool) {
+        syncWindowSpaceAXObserver()
         let screens = NSScreen.screens
         let allFrames = screens.map { $0.frame }
         let settings = DockSettings.shared
